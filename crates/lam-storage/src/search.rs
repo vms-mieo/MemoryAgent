@@ -212,6 +212,9 @@ fn source_label(hit: &SearchHit) -> String {
     }
 }
 
+const CONTEXT_CANDIDATE_POOL: usize = 40;
+const CONTEXT_ITEM_LIMIT: usize = 10;
+
 pub fn build_context(
     conn: &rusqlite::Connection,
     project_id: &lam_core::ProjectId,
@@ -238,10 +241,20 @@ pub fn build_context(
             project_id: *project_id,
             query,
             scope: None,
-            include_history: false,
-            limit: 10,
+            include_history: true,
+            limit: CONTEXT_CANDIDATE_POOL,
         },
     )?;
+    let hits: Vec<SearchHit> = hits
+        .into_iter()
+        .filter(|hit| {
+            matches!(
+                hit.status,
+                lam_core::MemoryStatus::Verified | lam_core::MemoryStatus::Proposed
+            )
+        })
+        .take(CONTEXT_ITEM_LIMIT)
+        .collect();
     let policy = crate::policies::get_policy(conn, project_id)
         .unwrap_or_else(|_| crate::policies::ProjectPolicy::default_for(*project_id));
     let hits: Vec<SearchHit> = if policy.strict() {
@@ -527,5 +540,70 @@ mod tests {
         assert!(response.estimated_tokens <= 1200);
         assert!(!response.items.is_empty());
         assert_eq!(response.schema_version, 1);
+    }
+
+    #[test]
+    fn context_includes_unreviewed_extractions_labelled_proposed() {
+        let mut conn = migrated_conn();
+        let clock = ManualClock::at(2026, 11, 2, 10, 0, 0);
+        let project_id = seeded_project(&mut conn, clock.now());
+        crate::memories::save_memory(
+            &mut conn,
+            crate::memories::SaveInput {
+                project_id,
+                scope: lam_core::Scope::Project,
+                kind: lam_core::MemoryKind::Lesson,
+                content: "uploader retries need jittered backoff".to_string(),
+                status: lam_core::MemoryStatus::Proposed,
+                actor: "extract:maintain".to_string(),
+                reason: None,
+                sources: Vec::new(),
+                idempotency_key: None,
+            },
+            clock.now(),
+        )
+        .expect("save");
+
+        let response = build_context(&conn, &project_id, "uploader backoff", 200).expect("context");
+
+        assert_eq!(response.items.len(), 1);
+        assert!(response.context.contains("[lesson|proposed]"));
+    }
+
+    #[test]
+    fn recent_memories_list_verified_before_proposed_and_skip_archived() {
+        let mut conn = migrated_conn();
+        let clock = ManualClock::at(2026, 11, 2, 10, 0, 0);
+        let project_id = seeded_project(&mut conn, clock.now());
+        for (content, status) in [
+            ("verified deploy rule", lam_core::MemoryStatus::Verified),
+            ("proposed newer lesson", lam_core::MemoryStatus::Proposed),
+            ("archived old note", lam_core::MemoryStatus::Archived),
+        ] {
+            crate::memories::save_memory(
+                &mut conn,
+                crate::memories::SaveInput {
+                    project_id,
+                    scope: lam_core::Scope::Project,
+                    kind: lam_core::MemoryKind::Lesson,
+                    content: content.to_string(),
+                    status,
+                    actor: "cli".to_string(),
+                    reason: None,
+                    sources: Vec::new(),
+                    idempotency_key: None,
+                },
+                clock.now(),
+            )
+            .expect("save");
+        }
+
+        let briefs = crate::memories::recent_memories(&conn, &project_id, 5).expect("recent");
+
+        let contents: Vec<&str> = briefs.iter().map(|brief| brief.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            vec!["verified deploy rule", "proposed newer lesson"]
+        );
     }
 }

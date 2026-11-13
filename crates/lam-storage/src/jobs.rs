@@ -150,7 +150,7 @@ pub fn lease_next(
     worker: &str,
     now: DateTime<Utc>,
     lease_ms: u64,
-    worker_note: &str,
+    skip_ids: &[String],
 ) -> Result<Option<Job>, lam_core::LamError> {
     if worker.trim().is_empty() {
         return Err(lam_core::LamError::validation(
@@ -158,17 +158,18 @@ pub fn lease_next(
             "worker id must not be empty".to_string(),
         ));
     }
-    let _ = worker_note;
+    let skipped = serde_json::to_string(skip_ids).map_err(lam_core::LamError::from)?;
     let tx = conn
         .transaction()
         .map_err(|e| lam_core::LamError::storage(e.to_string()))?;
     let candidate: Option<String> = tx
         .query_row(
             "SELECT id FROM maintenance_jobs
-             WHERE (state = 'pending' AND due_at <= ?1)
-                OR (state = 'leased' AND lease_until IS NOT NULL AND lease_until < ?1)
+             WHERE ((state = 'pending' AND due_at <= ?1)
+                OR (state = 'leased' AND lease_until IS NOT NULL AND lease_until < ?1))
+               AND id NOT IN (SELECT value FROM json_each(?2))
              ORDER BY due_at ASC LIMIT 1",
-            rusqlite::params![now.to_rfc3339()],
+            rusqlite::params![now.to_rfc3339(), skipped],
             |row| row.get(0),
         )
         .optional()
@@ -369,14 +370,14 @@ mod tests {
     fn lease_complete_cycle() {
         let mut conn = migrated_conn();
         let id = enqueue(&conn, "fact_extract", "session:s1", 0, at()).expect("enqueue");
-        let job = lease_next(&mut conn, "worker-1", at(), 60_000, "")
+        let job = lease_next(&mut conn, "worker-1", at(), 60_000, &[])
             .expect("lease")
             .expect("job");
         assert_eq!(job.id, id);
         assert_eq!(job.state, "leased");
         assert_eq!(job.attempts, 1);
         assert!(complete(&conn, &id, "worker-1").expect("complete"));
-        assert!(lease_next(&mut conn, "worker-1", at(), 60_000, "")
+        assert!(lease_next(&mut conn, "worker-1", at(), 60_000, &[])
             .expect("lease")
             .is_none());
     }
@@ -385,7 +386,7 @@ mod tests {
     fn expired_lease_is_recoverable_without_duplicates() {
         let mut conn = migrated_conn();
         let id = enqueue(&conn, "embed", "doc:d1", 0, at()).expect("enqueue");
-        let first = lease_next(&mut conn, "worker-1", at(), 60_000, "")
+        let first = lease_next(&mut conn, "worker-1", at(), 60_000, &[])
             .expect("lease")
             .expect("job");
         assert_eq!(first.id, id);
@@ -394,7 +395,7 @@ mod tests {
             rusqlite::params![id],
         )
         .expect("expire lease");
-        let second = lease_next(&mut conn, "worker-2", at(), 60_000, "")
+        let second = lease_next(&mut conn, "worker-2", at(), 60_000, &[])
             .expect("re-lease")
             .expect("job");
         assert_eq!(second.id, id);
@@ -411,11 +412,11 @@ mod tests {
         let conn = migrated_conn();
         let id = enqueue(&conn, "vacuum_cleanup", "global", 0, at()).expect("enqueue");
         let mut owned = conn;
-        let first = lease_next(&mut owned, "w", at(), 60_000, "")
+        let first = lease_next(&mut owned, "w", at(), 60_000, &[])
             .expect("lease")
             .expect("job");
         assert!(fail(&owned, &first.id, "boom", true, 2, at()).expect("fail"));
-        let second = lease_next(&mut owned, "w", at(), 60_000, "").expect("lease");
+        let second = lease_next(&mut owned, "w", at(), 60_000, &[]).expect("lease");
         assert!(second.is_none(), "backoff must defer the retry");
         let row: String = owned
             .query_row(

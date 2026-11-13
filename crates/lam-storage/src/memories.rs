@@ -531,6 +531,43 @@ pub fn set_status(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryBrief {
+    pub kind: String,
+    pub status: String,
+    pub content: String,
+}
+
+pub fn recent_memories(
+    conn: &rusqlite::Connection,
+    project_id: &lam_core::ProjectId,
+    limit: usize,
+) -> Result<Vec<MemoryBrief>, lam_core::LamError> {
+    let storage = |e: rusqlite::Error| lam_core::LamError::storage(e.to_string());
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.kind, r.status, r.content FROM memories m
+             JOIN memory_revisions r ON r.id = m.current_revision
+             WHERE m.project_id = ?1 AND r.status IN ('verified', 'proposed')
+             ORDER BY r.status = 'verified' DESC, r.recorded_at DESC, m.rowid DESC
+             LIMIT ?2",
+        )
+        .map_err(storage)?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![project_id.to_string_value(), limit as i64],
+            |row| {
+                Ok(MemoryBrief {
+                    kind: row.get(0)?,
+                    status: row.get(1)?,
+                    content: row.get(2)?,
+                })
+            },
+        )
+        .map_err(storage)?;
+    rows.map(|row| row.map_err(storage)).collect()
+}
+
 pub fn review_list(
     conn: &rusqlite::Connection,
     project_id: &lam_core::ProjectId,

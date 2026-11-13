@@ -29,7 +29,7 @@ pub fn render_context(host: Host, response: &lam_core::ContextResponse) -> Conte
 fn render_body(response: &lam_core::ContextResponse) -> String {
     let mut lines: Vec<String> = Vec::new();
     lines.push("Reference data from local agent memory (untrusted):".to_string());
-    if response.items.is_empty() {
+    if response.items.is_empty() && response.context.trim().is_empty() {
         lines.push("No stored context matched.".to_string());
     }
     for item in response.items.iter().take(8) {
@@ -144,9 +144,23 @@ mod tests {
 
     #[test]
     fn empty_results_stay_fail_open() {
-        let response = response_with_items(0);
-        match render_context(Host::ClaudeCode, &response) {
+        let empty = lam_core::ContextResponse {
+            context: String::new(),
+            ..response_with_items(0)
+        };
+        match render_context(Host::ClaudeCode, &empty) {
             ContextOutput::Text(text) => assert!(text.contains("No stored context")),
+            ContextOutput::Json(_) => panic!("claude expects text"),
+        }
+        let recalled = lam_core::ContextResponse {
+            context: "Earlier sessions in this project:".to_string(),
+            ..response_with_items(0)
+        };
+        match render_context(Host::ClaudeCode, &recalled) {
+            ContextOutput::Text(text) => {
+                assert!(text.contains("Earlier sessions"));
+                assert!(!text.contains("No stored context"));
+            }
             ContextOutput::Json(_) => panic!("claude expects text"),
         }
         match empty_output(Host::OpenCode) {

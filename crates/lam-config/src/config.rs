@@ -491,10 +491,11 @@ impl Config {
             }
         }
         match self.maintenance.schedule.as_str() {
-            "manual" | "launchd" | "systemd-user" => {}
+            "manual" | "launchd" | "systemd-user" | "hooks" => {}
             _ => {
                 return Err(lam_core::LamError::config(
-                    "maintenance.schedule must be manual, launchd or systemd-user".to_string(),
+                    "maintenance.schedule must be manual, launchd, systemd-user or hooks"
+                        .to_string(),
                 ))
             }
         }

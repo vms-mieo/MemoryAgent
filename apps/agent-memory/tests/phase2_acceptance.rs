@@ -313,7 +313,10 @@ fn hermes_session_visible_from_claude() {
         "hermes ingest failed: {}",
         String::from_utf8_lossy(&ingested.stderr)
     );
-    let recall = native_with_cwd("hermes-pre-llm.json", &project_dir);
+    let recall = String::from_utf8(native_with_cwd("hermes-pre-llm.json", &project_dir))
+        .expect("utf8 fixture")
+        .replace("hermes-sess-1", "hermes-sess-2")
+        .into_bytes();
     let context = run_cli(
         &home,
         &[

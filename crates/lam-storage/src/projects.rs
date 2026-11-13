@@ -29,6 +29,15 @@ pub fn normalize_path(input: &Path) -> PathBuf {
     out
 }
 
+pub fn project_root_for(path: &Path) -> PathBuf {
+    let canonical = normalize_path(path);
+    canonical
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
+        .unwrap_or(canonical)
+}
+
 pub fn identity_hash_for(canonical: &Path) -> String {
     blake3::hash(canonical.to_string_lossy().as_bytes())
         .to_hex()

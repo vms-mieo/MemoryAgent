@@ -23,33 +23,29 @@ pub fn maintain(
     let started = Instant::now();
     let budget = std::time::Duration::from_millis(budget_ms.max(1));
     let mut outcome = MaintainOutcome::default();
-    let mut deferred_ids: Vec<String> = Vec::new();
+    let mut skipped_ids: Vec<String> = Vec::new();
     loop {
         if started.elapsed() >= budget {
             outcome.budget_exceeded = true;
             break;
         }
-        let leased = match lam_storage::lease_next(conn, worker, chrono::Utc::now(), 120_000, "") {
+        let leased = match lam_storage::lease_next(
+            conn,
+            worker,
+            chrono::Utc::now(),
+            120_000,
+            &skipped_ids,
+        ) {
             Ok(job) => job,
             Err(_) => break,
         };
         let Some(job) = leased else {
             break;
         };
-        if deferred_ids.iter().any(|id| id == &job.id) {
-            let _ = lam_storage::release(conn, &job.id, "already deferred this run");
-            break;
-        }
         if let Some(kind) = only_kind {
             if job.kind != kind {
-                let _ = lam_storage::fail(
-                    conn,
-                    &job.id,
-                    "skipped by kind filter",
-                    false,
-                    1,
-                    chrono::Utc::now(),
-                );
+                let _ = lam_storage::release(conn, &job.id, "skipped by kind filter");
+                skipped_ids.push(job.id.clone());
                 continue;
             }
         }
@@ -63,7 +59,7 @@ pub fn maintain(
             }
             Ok(Err(e)) if e.code() == "E_REMOTE_DEFERRED" => {
                 outcome.deferred += 1;
-                deferred_ids.push(job.id.clone());
+                skipped_ids.push(job.id.clone());
                 let _ = lam_storage::release(conn, &job.id, &e.to_string());
             }
             Ok(Err(e)) => {
@@ -184,5 +180,59 @@ mod tests {
             Ok("done".to_string())
         });
         assert_eq!(outcome.succeeded, 1);
+    }
+
+    #[test]
+    fn deferred_job_does_not_block_jobs_queued_behind_it() {
+        let mut conn = migrated_conn();
+        lam_storage::enqueue(&conn, "fact_extract", "session:s-1", 0, at()).expect("enqueue");
+        lam_storage::enqueue(&conn, "vacuum_cleanup", "global", 0, at()).expect("enqueue");
+        conn.execute(
+            "UPDATE maintenance_jobs SET due_at = CASE kind WHEN 'fact_extract' THEN '2020-01-01T00:00:00+00:00' ELSE '2020-01-02T00:00:00+00:00' END",
+            [],
+        )
+        .expect("order jobs");
+        let handler = |_: &mut rusqlite::Connection,
+                       job: &lam_storage::Job|
+         -> Result<String, lam_core::LamError> {
+            if job.kind == "fact_extract" {
+                return Err(lam_core::LamError::validation(
+                    "E_REMOTE_DEFERRED",
+                    "remote extraction deferred to maintain".to_string(),
+                ));
+            }
+            Ok("done".to_string())
+        };
+        let outcome = maintain(&mut conn, "hook-startup", 5000, None, &handler);
+        assert_eq!(outcome.deferred, 1);
+        assert_eq!(outcome.succeeded, 1);
+    }
+
+    #[test]
+    fn kind_filter_leaves_other_kinds_pending() {
+        let mut conn = migrated_conn();
+        lam_storage::enqueue(&conn, "fact_extract", "session:s-1", 0, at()).expect("enqueue");
+        lam_storage::enqueue(&conn, "vacuum_cleanup", "global", 0, at()).expect("enqueue");
+        conn.execute(
+            "UPDATE maintenance_jobs SET due_at = '2020-01-01T00:00:00+00:00'",
+            [],
+        )
+        .expect("rewind due");
+        let outcome = maintain(
+            &mut conn,
+            "cli-maintain",
+            5000,
+            Some("vacuum_cleanup"),
+            &|_, _| Ok("done".to_string()),
+        );
+        assert_eq!(outcome.succeeded, 1);
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM maintenance_jobs WHERE kind = 'fact_extract'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("state");
+        assert_eq!(state, "pending");
     }
 }

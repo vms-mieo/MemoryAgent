@@ -179,6 +179,7 @@ pub fn handle_fact_extract(
     let session_ref = job
         .input_ref
         .strip_prefix("session:")
+        .or_else(|| job.input_ref.strip_prefix("episode:"))
         .unwrap_or(job.input_ref.as_str());
     let episodes = episode_texts_for_session(conn, session_ref)?;
     if episodes.is_empty() {
@@ -457,7 +458,11 @@ fn run_configured_extractor(
         Err(e) => return Err(e),
     };
     let mut out = Vec::new();
-    for candidate in found.into_iter().take(32) {
+    for candidate in found
+        .into_iter()
+        .filter(|candidate| is_meaningful_statement(&candidate.statement))
+        .take(32)
+    {
         let triple = if candidate.kind == "fact" {
             parse_uses_statement(&candidate.statement)
         } else {
@@ -479,6 +484,14 @@ fn run_configured_extractor(
     Ok(out)
 }
 
+const MIN_STATEMENT_WORDS: usize = 4;
+
+fn is_meaningful_statement(statement: &str) -> bool {
+    let trimmed = statement.trim();
+    let looks_like_markup = trimmed.starts_with(['"', '{', '[', '<']);
+    !looks_like_markup && trimmed.split_whitespace().count() >= MIN_STATEMENT_WORDS
+}
+
 fn episode_texts_for_session(
     conn: &rusqlite::Connection,
     session_ref: &str,
@@ -487,7 +500,7 @@ fn episode_texts_for_session(
         .prepare(
             "SELECT e.id, e.summary FROM episodes e
              JOIN sessions s ON s.id = e.session_id
-             WHERE s.external_session_id = ?1 OR s.id = ?1
+             WHERE s.external_session_id = ?1 OR s.id = ?1 OR e.id = ?1
              ORDER BY e.rowid ASC",
         )
         .map_err(|e| lam_core::LamError::storage(e.to_string()))?;
@@ -930,5 +943,38 @@ mod tests {
         .expect("extract");
         assert_eq!(outcome.candidates, 0);
         assert!(outcome.deferred > 0);
+    }
+
+    #[test]
+    fn extractor_fragments_are_not_kept_as_memories() {
+        assert!(is_meaningful_statement(
+            "Agent verifies sha256 before replacing the binary"
+        ));
+        assert!(!is_meaningful_statement("\"those\""));
+        assert!(!is_meaningful_statement(
+            "\"body\": \"The goal contains only build\""
+        ));
+        assert!(!is_meaningful_statement("too short"));
+    }
+
+    #[test]
+    fn episode_scoped_job_extracts_only_that_episode() {
+        let mut conn = migrated_conn();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cwd = dir.path().to_string_lossy().to_string();
+        write_session_with_stop(&mut conn, "s-scoped", &cwd);
+        let episode_id: String = conn
+            .query_row("SELECT id FROM episodes LIMIT 1", [], |row| row.get(0))
+            .expect("episode");
+        let project_id = lam_storage::resolve_existing_by_path(&conn, dir.path())
+            .expect("project")
+            .id;
+        let job = leased_job("fact_extract", &format!("episode:{episode_id}"));
+        let ctx = PipelineContext::deterministic(365);
+
+        let outcome =
+            handle_fact_extract(&mut conn, &job, &ctx, at(), &project_id, "test").expect("extract");
+
+        assert_eq!(outcome.candidates, 1);
     }
 }

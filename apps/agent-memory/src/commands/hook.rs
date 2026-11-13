@@ -115,6 +115,9 @@ fn ingest_with_paths(
                     &config,
                     Duration::from_millis(config.maintenance.startup_budget_ms.min(500)),
                 );
+                if outcome.episode_id.is_some() {
+                    spawn_background_maintain(paths, &config);
+                }
                 break;
             }
             Err(e) if lam_storage::is_retryable_message(&e.to_string()) && attempt < 3 => {
@@ -159,13 +162,53 @@ fn enqueue_followups(
     if !outcome.stored {
         return;
     }
-    let needs_extract = matches!(
-        event.event_type.as_str(),
-        "session.stop" | "session.end" | "session.checkpoint" | "session.idle"
-    );
-    if needs_extract {
-        let input_ref = format!("session:{}", event.external_session_id);
+    let Some(episode_id) = &outcome.episode_id else {
+        return;
+    };
+    if event.event_type != "session.end" {
+        let input_ref = format!("episode:{episode_id}");
         let _ = lam_storage::enqueue(conn, "fact_extract", &input_ref, 0, now);
+    }
+}
+
+const BACKGROUND_MAINTAIN_BUDGET_MS: &str = "120000";
+const BACKGROUND_MAINTAIN_MIN_GAP: Duration = Duration::from_secs(120);
+
+fn background_maintain_due(marker: &std::path::Path) -> bool {
+    std::fs::metadata(marker)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .map(|age| age >= BACKGROUND_MAINTAIN_MIN_GAP)
+        .unwrap_or(true)
+}
+
+fn spawn_background_maintain(paths: &lam_config::ResolvedPaths, config: &lam_config::Config) {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let extraction = &config.models.extraction;
+    let remote_extraction = extraction.provider.trim() != "none" && extraction.allow_remote;
+    if config.maintenance.schedule != "hooks" || !remote_extraction {
+        return;
+    }
+    let marker = paths.data_dir.join("maintain.last");
+    if !background_maintain_due(&marker) || std::fs::write(&marker, b"").is_err() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let spawned = std::process::Command::new(exe)
+        .arg("--home")
+        .arg(&paths.data_dir)
+        .args(["maintain", "--budget-ms", BACKGROUND_MAINTAIN_BUDGET_MS])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
+    if let Err(e) = spawned {
+        eprintln!("lam hook ingest notice: background maintain not started: {e}");
     }
 }
 
@@ -216,12 +259,20 @@ fn run_context(
                 .checked_sub(started.elapsed())
                 .unwrap_or(Duration::from_millis(0)),
         );
-        let project = lam_storage::resolve_ref(&mut conn, &event.cwd, now, false)?;
+        let root = lam_storage::project_root_for(std::path::Path::new(&event.cwd));
+        let project = lam_storage::resolve_ref(&mut conn, &root.to_string_lossy(), now, false)?;
         let task = args.task.clone().unwrap_or_else(|| context_task(&event));
         let allowance = config.recall.auto_inject_max_tokens.min(1000);
-        let response = lam_storage::build_context(&conn, &project.id, &task, allowance)?;
-        let mut response = response;
-        append_resume(&conn, &project.id, &mut response);
+        let mut response = lam_storage::build_context(&conn, &project.id, &task, allowance)?;
+        append_resume(
+            &conn,
+            &project.id,
+            &event,
+            &task,
+            allowance,
+            now,
+            &mut response,
+        );
         let rendered = lam_adapters::output::render_context(host, &response);
         if as_json {
             let document = match &rendered {
@@ -238,6 +289,17 @@ fn run_context(
             );
         } else {
             lam_adapters::output::emit(rendered);
+        }
+        drop(conn);
+        if is_human_prompt(&event) {
+            let mut prompt_event = event.clone();
+            if let Err(e) = ingest_with_paths(&paths, &mut prompt_event, now) {
+                eprintln!(
+                    "lam hook context notice: prompt not captured: [{}] {}",
+                    e.code(),
+                    e
+                );
+            }
         }
         Ok(())
     })();
@@ -263,45 +325,130 @@ fn run_context(
     }
 }
 
+fn is_human_prompt(event: &lam_core::NormalizedEvent) -> bool {
+    let excerpt = event
+        .payload
+        .get("prompt_excerpt")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    event.event_type == "prompt.submit" && !excerpt.trim_start().starts_with('<')
+}
+
+const RECALLED_EPISODE_LIMIT: usize = 3;
+const RECALLED_EPISODE_CHARS: usize = 320;
+
 fn append_resume(
     conn: &rusqlite::Connection,
     project_id: &lam_core::ProjectId,
+    event: &lam_core::NormalizedEvent,
+    task: &str,
+    token_allowance: u32,
+    now: chrono::DateTime<chrono::Utc>,
     response: &mut lam_core::ContextResponse,
 ) {
-    let resume = match lam_storage::load_resume(conn, project_id) {
-        Ok(found) => found,
-        Err(_) => return,
+    let mut lines = pending_work_lines(conn, project_id);
+    let session_start = task == lam_adapters::output::SESSION_START_TASK;
+    if session_start && response.items.is_empty() {
+        lines.extend(known_memory_lines(conn, project_id));
+    }
+    let query = if session_start { "" } else { task };
+    let recalled = lam_storage::recall_episodes(
+        conn,
+        project_id,
+        query,
+        &event.external_session_id,
+        RECALLED_EPISODE_LIMIT,
+        now,
+    )
+    .unwrap_or_default();
+    if !recalled.is_empty() {
+        lines.push("Earlier sessions in this project:".to_string());
+    }
+    for episode in recalled {
+        let day: String = episode.session_started_at.chars().take(10).collect();
+        let body = episode
+            .summary
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        lines.push(format!(
+            "- [{day}] {}",
+            truncate_lines(&body, RECALLED_EPISODE_CHARS)
+        ));
+    }
+    if lines.is_empty() {
+        return;
+    }
+    let mut context = if response.items.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", response.context)
     };
-    let mut lines: Vec<String> = Vec::new();
-    if let Some(state) = resume.working_state {
-        lines.push("Pending work from last checkpoint:".to_string());
-        match serde_json::from_str::<serde_json::Value>(&state.state_json) {
-            Ok(value) => {
-                for key in ["goal", "current_task", "next_steps", "blockers"] {
-                    if let Some(text) = resume_field(&value, key) {
-                        if !text.trim().is_empty() {
-                            lines.push(format!("{key}: {}", truncate_lines(&text, 400)));
-                        }
+    for (index, line) in lines.iter().enumerate() {
+        let candidate = format!("{context}{line}\n");
+        if index > 1 && lam_core::estimate_tokens(&candidate) > token_allowance {
+            break;
+        }
+        context = candidate;
+    }
+    let context = context.trim_end().to_string();
+    response.estimated_tokens = lam_core::estimate_tokens(&context);
+    response.context = context;
+}
+
+const KNOWN_MEMORY_LIMIT: usize = 6;
+const KNOWN_MEMORY_CHARS: usize = 200;
+
+fn known_memory_lines(
+    conn: &rusqlite::Connection,
+    project_id: &lam_core::ProjectId,
+) -> Vec<String> {
+    let briefs =
+        lam_storage::recent_memories(conn, project_id, KNOWN_MEMORY_LIMIT).unwrap_or_default();
+    if briefs.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec!["Known about this project:".to_string()];
+    for brief in briefs {
+        let body = brief
+            .content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        lines.push(format!(
+            "- [{}|{}] {}",
+            brief.kind,
+            brief.status,
+            truncate_lines(&body, KNOWN_MEMORY_CHARS)
+        ));
+    }
+    lines
+}
+
+fn pending_work_lines(
+    conn: &rusqlite::Connection,
+    project_id: &lam_core::ProjectId,
+) -> Vec<String> {
+    let Ok(resume) = lam_storage::load_resume(conn, project_id) else {
+        return Vec::new();
+    };
+    let Some(state) = resume.working_state else {
+        return Vec::new();
+    };
+    let mut lines = vec!["Pending work from last checkpoint:".to_string()];
+    match serde_json::from_str::<serde_json::Value>(&state.state_json) {
+        Ok(value) => {
+            for key in ["goal", "current_task", "next_steps", "blockers"] {
+                if let Some(text) = resume_field(&value, key) {
+                    if !text.trim().is_empty() {
+                        lines.push(format!("{key}: {}", truncate_lines(&text, 400)));
                     }
                 }
             }
-            Err(_) => {
-                lines.push(truncate_lines(&state.state_json, 400));
-            }
         }
+        Err(_) => lines.push(truncate_lines(&state.state_json, 400)),
     }
-    if let Some(episode) = resume.last_episode {
-        lines.push(format!(
-            "Last episode [{}]: {}",
-            episode.topics,
-            truncate_lines(&episode.summary, 400)
-        ));
-    }
-    if !lines.is_empty() {
-        response.context.push('\n');
-        response.context.push_str(&lines.join("\n"));
-        response.estimated_tokens = lam_core::estimate_tokens(&response.context);
-    }
+    lines
 }
 
 fn resume_field(value: &serde_json::Value, key: &str) -> Option<String> {
@@ -336,4 +483,41 @@ fn context_task(event: &lam_core::NormalizedEvent) -> String {
         }
     }
     lam_adapters::output::SESSION_START_TASK.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prompt_event(excerpt: &str) -> lam_core::NormalizedEvent {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "host": "claude-code",
+            "event_type": "prompt.submit",
+            "external_session_id": "s-1",
+            "event_id": "prompt-1",
+            "cwd": "/tmp/project",
+            "git_branch": null,
+            "timestamp": "2026-11-02T09:00:00Z",
+            "payload": {"prompt_excerpt": excerpt},
+        }))
+        .expect("event")
+    }
+
+    #[test]
+    fn harness_notifications_are_not_captured_as_user_requests() {
+        assert!(is_human_prompt(&prompt_event("add retry to the uploader")));
+        assert!(!is_human_prompt(&prompt_event(
+            "<task-notification> <task-id>b1</task-id>"
+        )));
+    }
+
+    #[test]
+    fn background_maintain_is_throttled_by_a_fresh_marker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("maintain.last");
+        assert!(background_maintain_due(&marker));
+        std::fs::write(&marker, b"").expect("marker");
+        assert!(!background_maintain_due(&marker));
+    }
 }

@@ -10,6 +10,7 @@ pub struct IngestOutcome {
     pub project_id: Option<lam_core::ProjectId>,
     pub session_id: Option<lam_core::SessionId>,
     pub event_key: Option<String>,
+    pub episode_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +56,7 @@ pub fn ingest_normalized(
             project_id: None,
             session_id: None,
             event_key: None,
+            episode_id: None,
         });
     }
     let canonical = lam_storage_path(event)?;
@@ -68,6 +70,7 @@ pub fn ingest_normalized(
             project_id: Some(project.id),
             session_id: None,
             event_key: None,
+            episode_id: None,
         });
     }
     if let Some(denied) = denied_transcript_path(&policy, event) {
@@ -77,14 +80,15 @@ pub fn ingest_normalized(
             project_id: Some(project.id),
             session_id: None,
             event_key: None,
+            episode_id: None,
         });
     }
     filter_denied_files(&policy, event);
     let session = ensure_session(conn, &project, event, now)?;
     let key = crate::projects::record_event(conn, &session.id, event)?;
-    match event.event_type.as_str() {
+    let episode_id = match event.event_type.as_str() {
         "session.end" => {
-            store_episode(
+            let stored = store_episode(
                 conn,
                 &session.id,
                 &episode_abstract(event),
@@ -94,21 +98,20 @@ pub fn ingest_normalized(
                 now,
             )?;
             let _ = crate::projects::end_session(conn, &session.id, now);
+            Some(stored)
         }
-        "session.stop" | "session.idle" => {
-            store_episode(
-                conn,
-                &session.id,
-                &episode_abstract(event),
-                &episode_summary(event),
-                "session-delta",
-                episodic_ttl_days,
-                now,
-            )?;
-        }
+        "session.stop" | "session.idle" => Some(store_episode(
+            conn,
+            &session.id,
+            &episode_abstract(event),
+            &with_user_request(conn, &session.id, episode_summary(event)),
+            "session-delta",
+            episodic_ttl_days,
+            now,
+        )?),
         "session.checkpoint" => {
             store_working_state(conn, &session.id, event, now)?;
-            store_episode(
+            Some(store_episode(
                 conn,
                 &session.id,
                 &episode_abstract(event),
@@ -116,10 +119,10 @@ pub fn ingest_normalized(
                 "checkpoint",
                 episodic_ttl_days,
                 now,
-            )?;
+            )?)
         }
-        _ => {}
-    }
+        _ => None,
+    };
     crate::db::harden_current_db(conn);
     Ok(IngestOutcome {
         stored: true,
@@ -127,6 +130,7 @@ pub fn ingest_normalized(
         project_id: Some(project.id),
         session_id: Some(session.id),
         event_key: Some(key),
+        episode_id,
     })
 }
 
@@ -170,7 +174,7 @@ fn lam_storage_path(
             "event carries no working directory".to_string(),
         ));
     }
-    Ok(path.to_path_buf())
+    Ok(crate::projects::project_root_for(path))
 }
 
 fn ensure_session(
@@ -301,6 +305,27 @@ fn episode_summary(event: &lam_core::NormalizedEvent) -> String {
     parts.join("\n")
 }
 
+fn with_user_request(
+    conn: &rusqlite::Connection,
+    session_id: &lam_core::SessionId,
+    summary: String,
+) -> String {
+    let latest_prompt: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(sanitized_payload, '$.prompt_excerpt') FROM session_events
+             WHERE session_id = ?1 AND kind = 'prompt.submit' ORDER BY rowid DESC LIMIT 1",
+            rusqlite::params![session_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap_or(None);
+    match latest_prompt {
+        Some(prompt) if !prompt.trim().is_empty() => {
+            format!("user_request: {}\n{summary}", truncate_chars(&prompt, 500))
+        }
+        _ => summary,
+    }
+}
+
 fn excerpt_of(value: &serde_json::Value) -> Option<String> {
     match value {
         serde_json::Value::String(text) => Some(text.clone()),
@@ -336,7 +361,7 @@ fn store_episode(
     topics: &str,
     episodic_ttl_days: u64,
     now: DateTime<Utc>,
-) -> Result<(), lam_core::LamError> {
+) -> Result<String, lam_core::LamError> {
     let expires_at = now + chrono::Duration::days(episodic_ttl_days.max(1) as i64);
     let episode_id = lam_core::RevisionId::new().to_string();
     conn.execute(
@@ -358,7 +383,7 @@ fn store_episode(
     )
     .map_err(|e| lam_core::LamError::storage(e.to_string()))?;
     crate::db::harden_current_db(conn);
-    Ok(())
+    Ok(episode_id)
 }
 
 fn store_working_state(
@@ -774,5 +799,81 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM session_events", [], |row| row.get(0))
             .expect("count events");
         assert_eq!(events, 1);
+    }
+
+    fn typed_event(
+        cwd: &str,
+        session: &str,
+        event_type: &str,
+        payload: serde_json::Value,
+    ) -> lam_core::NormalizedEvent {
+        raw_event(serde_json::json!({
+            "schema_version": 1,
+            "host": "claude-code",
+            "event_type": event_type,
+            "external_session_id": session,
+            "event_id": format!("{event_type}-{session}"),
+            "cwd": cwd,
+            "git_branch": null,
+            "timestamp": "2026-11-02T00:02:00Z",
+            "payload": payload,
+        }))
+    }
+
+    #[test]
+    fn stop_episode_records_the_user_request_that_led_to_it() {
+        let mut conn = migrated_conn();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cwd = dir.path().to_string_lossy().to_string();
+        let mut prompt = typed_event(
+            &cwd,
+            "s-req",
+            "prompt.submit",
+            serde_json::json!({"prompt_excerpt": "add retry to the uploader"}),
+        );
+        ingest_normalized(&mut conn, &mut prompt, 365, at()).expect("prompt");
+        let mut stop = typed_event(
+            &cwd,
+            "s-req",
+            "session.stop",
+            serde_json::json!({"last_message_excerpt": "Retry added with backoff"}),
+        );
+
+        ingest_normalized(&mut conn, &mut stop, 365, at()).expect("stop");
+
+        let summary: String = conn
+            .query_row("SELECT summary FROM episodes", [], |row| row.get(0))
+            .expect("episode");
+        assert!(summary.contains("user_request: add retry to the uploader"));
+        assert!(summary.contains("Retry added with backoff"));
+    }
+
+    #[test]
+    fn events_from_a_subdirectory_join_the_git_root_project() {
+        let mut conn = migrated_conn();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nested = dir.path().join("be").join("internal");
+        std::fs::create_dir_all(&nested).expect("nested");
+        std::fs::create_dir(dir.path().join(".git")).expect("git dir");
+        let mut root_stop = typed_event(
+            &dir.path().to_string_lossy(),
+            "s-root",
+            "session.stop",
+            serde_json::json!({"last_message_excerpt": "root work"}),
+        );
+        let mut nested_stop = typed_event(
+            &nested.to_string_lossy(),
+            "s-nested",
+            "session.stop",
+            serde_json::json!({"last_message_excerpt": "nested work"}),
+        );
+
+        ingest_normalized(&mut conn, &mut root_stop, 365, at()).expect("root");
+        ingest_normalized(&mut conn, &mut nested_stop, 365, at()).expect("nested");
+
+        let projects: i64 = conn
+            .query_row("SELECT COUNT(*) FROM projects", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(projects, 1);
     }
 }

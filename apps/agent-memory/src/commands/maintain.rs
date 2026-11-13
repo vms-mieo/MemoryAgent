@@ -147,7 +147,8 @@ fn project_for_session(
 ) -> Result<Option<lam_core::ProjectId>, lam_core::LamError> {
     let row: Option<String> = conn
         .query_row(
-            "SELECT project_id FROM sessions WHERE external_session_id = ?1 OR id = ?1",
+            "SELECT project_id FROM sessions WHERE external_session_id = ?1 OR id = ?1
+                OR id = (SELECT session_id FROM episodes WHERE id = ?1)",
             rusqlite::params![session_ref],
             |row| row.get(0),
         )
@@ -174,6 +175,7 @@ pub(crate) fn dispatch_job(
             let session_ref = job
                 .input_ref
                 .strip_prefix("session:")
+                .or_else(|| job.input_ref.strip_prefix("episode:"))
                 .unwrap_or(job.input_ref.as_str());
             let project_id = match project_for_session(conn, session_ref)? {
                 Some(found) => found,
