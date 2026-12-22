@@ -232,7 +232,7 @@ pub fn build_context(
         )?,
         None => Vec::new(),
     };
-    let hits: Vec<SearchHit> = hits
+    let hits: Vec<SearchHit> = crate::query_terms::keep_relevant(&terms, hits, |hit| &hit.content)
         .into_iter()
         .filter(|hit| {
             matches!(

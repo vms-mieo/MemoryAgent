@@ -32,12 +32,6 @@ fn render_body(response: &lam_core::ContextResponse) -> String {
     if response.items.is_empty() && response.context.trim().is_empty() {
         lines.push("No stored context matched.".to_string());
     }
-    for item in response.items.iter().take(8) {
-        lines.push(format!(
-            "- [{}|{}] {} ({})",
-            item.kind, item.status, item.memory_id, item.source
-        ));
-    }
     if !response.context.trim().is_empty() {
         lines.push(response.context.clone());
     }

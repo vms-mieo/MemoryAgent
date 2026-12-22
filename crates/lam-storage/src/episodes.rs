@@ -62,10 +62,10 @@ pub struct RecalledEpisode {
 }
 
 const RECALL_CANDIDATE_POOL: i64 = 40;
-const MIN_MATCHED_TERMS: usize = 2;
 const RECALL_COLUMNS: &str = "e.id, e.abstract, e.summary, e.topics, s.started_at, s.id";
 const RECALL_FILTER: &str = "s.project_id = ?1
                AND e.topics <> 'session-end'
+               AND e.summary NOT LIKE 'session.% recorded'
                AND COALESCE(s.external_session_id, '') <> ?2
                AND (e.expires_at IS NULL OR e.expires_at > ?3)";
 
@@ -129,17 +129,7 @@ pub fn recall_episodes(
             RECALL_CANDIDATE_POOL
         ],
     )?;
-    let required = terms.len().min(MIN_MATCHED_TERMS);
-    let mut relevant: Vec<(usize, RecalledEpisode)> = matched
-        .into_iter()
-        .map(|episode| {
-            let matches = crate::query_terms::matched_term_count(&terms, &episode.summary);
-            (matches, episode)
-        })
-        .filter(|(matches, _)| *matches >= required)
-        .collect();
-    relevant.sort_by_key(|(matches, _)| std::cmp::Reverse(*matches));
-    let ranked = relevant.into_iter().map(|(_, episode)| episode).collect();
+    let ranked = crate::query_terms::keep_relevant(&terms, matched, |episode| &episode.summary);
     Ok(spread_across_sessions(ranked, limit))
 }
 
@@ -384,6 +374,29 @@ mod tests {
         let generic =
             recall_episodes(&conn, &project_id, "tiếp tục đi", "s-now", 2, at()).expect("recall");
         assert!(generic.is_empty());
+    }
+
+    #[test]
+    fn recall_skips_checkpoints_without_content() {
+        let mut conn = migrated_conn();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut stop = stop_event("s-1", dir.path(), "Moved the registry to a new domain");
+        crate::capture::ingest_normalized(&mut conn, &mut stop, 365, at()).expect("ingest");
+        conn.execute(
+            "INSERT INTO episodes (id, session_id, abstract, summary, topics, quality, expires_at)
+             SELECT 'ep-empty', id, 'Pre-compact checkpoint', 'session.checkpoint recorded', 'checkpoint', 0.5, NULL
+             FROM sessions LIMIT 1",
+            [],
+        )
+        .expect("insert");
+        let project_id = crate::projects::resolve_existing_by_path(&conn, dir.path())
+            .expect("project")
+            .id;
+
+        let recalled = recall_episodes(&conn, &project_id, "", "s-now", 3, at()).expect("recall");
+
+        assert_eq!(recalled.len(), 1);
+        assert!(recalled[0].summary.contains("registry"));
     }
 
     #[test]

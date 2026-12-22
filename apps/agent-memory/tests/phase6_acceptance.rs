@@ -654,6 +654,7 @@ fn cloud_extraction_round_trip_stays_proposed() {
         while !server_flag.load(std::sync::atomic::Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).expect("blocking stream");
                     stream
                         .set_read_timeout(Some(std::time::Duration::from_secs(30)))
                         .ok();
@@ -833,6 +834,7 @@ fn cloud_extraction_sends_go_headers() {
         while !server_flag.load(std::sync::atomic::Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).expect("blocking stream");
                     stream
                         .set_read_timeout(Some(std::time::Duration::from_secs(30)))
                         .ok();
@@ -1009,6 +1011,7 @@ fn hook_startup_skips_remote_extraction() {
                 }
             };
             server_hits.fetch_add(1, Ordering::SeqCst);
+            accepted.set_nonblocking(false).expect("blocking stream");
             accepted
                 .set_read_timeout(Some(std::time::Duration::from_secs(30)))
                 .ok();

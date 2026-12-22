@@ -2,6 +2,7 @@ const MAX_TERMS: usize = 24;
 const MAX_RAW_TOKENS: usize = 10;
 const MIN_TERM_CHARS: usize = 2;
 const MIN_PREFIX_CHARS: usize = 4;
+const MIN_MATCHED_TERMS: usize = 2;
 const EXCERPT_STEP_WORDS: usize = 8;
 
 const COMMON_WORDS: &str = "
@@ -10,7 +11,7 @@ vào của các nào muốn sao đó thêm khi vẫn gì với thấy phải v�
 hiện nhưng thể còn lên xong chỗ theo đúng những trong từ sẽ đến chỉ về giờ hết đâu tại khác cũng
 trước ra thôi nó anh em mình tiếp tục đc nếu nhiều quá à nên cách hơn đây giúp ạ nha nhá ấy ý thế
 rất hay hoặc bằng do lúc sau vừa đều mọi việc cái con người ta họ chúng tất kiểm tra lỗi sửa chạy
-tạo tìm thử báo hoàn thành toàn bộ kỹ ok oke okay yes no
+tạo tìm thử báo hoàn thành toàn bộ kỹ mới cũ biết nghĩ cứ bắt đầu từng chung nhất thông tin nói hỏi ok oke okay yes no
 the an and or of to in on at is are was were be been it this that these those for with from by as
 do does did can could should would will please you your we our me my now then so if not but just
 let make get need want check fix code commit push test review continue go
@@ -53,6 +54,26 @@ pub(crate) fn matched_term_count(terms: &[String], text: &str) -> usize {
         .iter()
         .filter(|term| words.iter().any(|word| same_stem(word, term)))
         .count()
+}
+
+pub(crate) fn keep_relevant<T>(
+    terms: &[String],
+    candidates: Vec<T>,
+    text_of: impl Fn(&T) -> &str,
+) -> Vec<T> {
+    let mut scored: Vec<(usize, T)> = candidates
+        .into_iter()
+        .map(|candidate| (matched_term_count(terms, text_of(&candidate)), candidate))
+        .collect();
+    let best = scored
+        .iter()
+        .map(|(matches, _)| *matches)
+        .max()
+        .unwrap_or(0);
+    let required = terms.len().min(MIN_MATCHED_TERMS).max(best.div_ceil(2));
+    scored.retain(|(matches, _)| *matches >= required);
+    scored.sort_by_key(|(matches, _)| std::cmp::Reverse(*matches));
+    scored.into_iter().map(|(_, candidate)| candidate).collect()
 }
 
 pub fn focused_excerpt(text: &str, query: &str, limit: usize) -> String {
@@ -108,6 +129,18 @@ mod tests {
     fn explicit_search_for_a_common_word_still_has_a_query() {
         assert_eq!(fallback_query("lỗi?").as_deref(), Some("\"lỗi\""));
         assert_eq!(fallback_query("?!"), None);
+    }
+
+    #[test]
+    fn weak_matches_are_dropped_when_a_strong_one_exists() {
+        let terms = salient_terms("kafka topic retention cluster broker");
+        let kept = keep_relevant(
+            &terms,
+            vec!["kafka topic only", "kafka topic retention cluster broker"],
+            |text| text,
+        );
+        assert_eq!(kept, ["kafka topic retention cluster broker"]);
+        assert!(keep_relevant(&terms, vec!["one kafka mention"], |text| text).is_empty());
     }
 
     #[test]
