@@ -53,24 +53,6 @@ fn validated_limit(limit: usize) -> Result<i64, lam_core::LamError> {
     Ok(limit as i64)
 }
 
-fn fallback_fts_query(raw: &str) -> Option<String> {
-    let tokens: Vec<String> = raw
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .take(10)
-        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-        .collect();
-    if tokens.is_empty() {
-        None
-    } else {
-        Some(tokens.join(" OR "))
-    }
-}
-
-fn task_or_query(task: &str) -> String {
-    fallback_fts_query(task).unwrap_or_else(|| task.to_string())
-}
-
 fn parse_scope(text: &str) -> Result<lam_core::Scope, lam_core::LamError> {
     text.parse::<lam_core::Scope>()
 }
@@ -91,13 +73,13 @@ pub fn search_memories(
     let limit = validated_limit(params.limit)?;
     match search_with_fts(conn, &params, &query, limit) {
         Ok(hits) if !hits.is_empty() => Ok(hits),
-        Ok(_) => match fallback_fts_query(&query) {
+        Ok(_) => match crate::query_terms::fallback_query(&query) {
             Some(fallback) if fallback != query => search_with_fts(conn, &params, &fallback, limit),
             _ => Ok(Vec::new()),
         },
         Err(e) if crate::db::is_retryable_message(&e.to_string()) => Err(e),
         Err(original) => {
-            if let Some(fallback) = fallback_fts_query(&query) {
+            if let Some(fallback) = crate::query_terms::fallback_query(&query) {
                 search_with_fts(conn, &params, &fallback, limit).map_err(|_| original)
             } else {
                 Err(original)
@@ -234,17 +216,22 @@ pub fn build_context(
             "token_budget must be within 1 and 8000".to_string(),
         ));
     }
-    let query = task_or_query(trimmed);
-    let hits = search_memories(
-        conn,
-        SearchParams {
-            project_id: *project_id,
-            query,
-            scope: None,
-            include_history: true,
-            limit: CONTEXT_CANDIDATE_POOL,
-        },
-    )?;
+    let terms = crate::query_terms::salient_terms(trimmed);
+    let hits = match crate::query_terms::any_of(&terms) {
+        Some(query) => search_with_fts(
+            conn,
+            &SearchParams {
+                project_id: *project_id,
+                query: query.clone(),
+                scope: None,
+                include_history: true,
+                limit: CONTEXT_CANDIDATE_POOL,
+            },
+            &query,
+            CONTEXT_CANDIDATE_POOL as i64,
+        )?,
+        None => Vec::new(),
+    };
     let hits: Vec<SearchHit> = hits
         .into_iter()
         .filter(|hit| {

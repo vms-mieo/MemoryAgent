@@ -1,6 +1,5 @@
 use chrono::DateTime;
 use chrono::Utc;
-use rusqlite::OptionalExtension;
 
 #[derive(Debug, Clone)]
 pub struct EpisodeHit {
@@ -10,20 +9,6 @@ pub struct EpisodeHit {
     pub snippet: String,
     pub topics: String,
     pub rank: f64,
-}
-
-fn fallback_query(raw: &str) -> Option<String> {
-    let tokens: Vec<String> = raw
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .take(10)
-        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-        .collect();
-    if tokens.is_empty() {
-        None
-    } else {
-        Some(tokens.join(" OR "))
-    }
 }
 
 pub fn search_episodes(
@@ -48,7 +33,7 @@ pub fn search_episodes(
     }
     match search_episodes_fts(conn, project_id, trimmed, limit as i64, now) {
         Ok(hits) if !hits.is_empty() => Ok(hits),
-        Ok(_) => match fallback_query(trimmed) {
+        Ok(_) => match crate::query_terms::fallback_query(trimmed) {
             Some(fallback) if fallback != trimmed => {
                 search_episodes_fts(conn, project_id, &fallback, limit as i64, now)
             }
@@ -56,7 +41,7 @@ pub fn search_episodes(
         },
         Err(e) if crate::db::is_retryable_message(&e.to_string()) => Err(e),
         Err(original) => {
-            if let Some(fallback) = fallback_query(trimmed) {
+            if let Some(fallback) = crate::query_terms::fallback_query(trimmed) {
                 search_episodes_fts(conn, project_id, &fallback, limit as i64, now)
                     .map_err(|_| original)
             } else {
@@ -73,10 +58,12 @@ pub struct RecalledEpisode {
     pub summary: String,
     pub topics: String,
     pub session_started_at: String,
+    pub session_id: String,
 }
 
-const RECALL_CANDIDATE_POOL: usize = 20;
-const RECALL_COLUMNS: &str = "e.id, e.abstract, e.summary, e.topics, s.started_at";
+const RECALL_CANDIDATE_POOL: i64 = 40;
+const MIN_MATCHED_TERMS: usize = 2;
+const RECALL_COLUMNS: &str = "e.id, e.abstract, e.summary, e.topics, s.started_at, s.id";
 const RECALL_FILTER: &str = "s.project_id = ?1
                AND e.topics <> 'session-end'
                AND COALESCE(s.external_session_id, '') <> ?2
@@ -89,6 +76,7 @@ fn recalled_from_row(row: &rusqlite::Row) -> Result<RecalledEpisode, rusqlite::E
         summary: row.get(2)?,
         topics: row.get(3)?,
         session_started_at: row.get(4)?,
+        session_id: row.get(5)?,
     })
 }
 
@@ -100,63 +88,84 @@ pub fn recall_episodes(
     limit: usize,
     now: DateTime<Utc>,
 ) -> Result<Vec<RecalledEpisode>, lam_core::LamError> {
-    let storage = |e: rusqlite::Error| lam_core::LamError::storage(e.to_string());
     let project = project_id.to_string_value();
     let stamp = now.to_rfc3339();
-    let mut candidates: Vec<RecalledEpisode> = Vec::new();
-    if !query.trim().is_empty() {
-        let matched = search_episodes(conn, project_id, query, RECALL_CANDIDATE_POOL, now)
-            .unwrap_or_default();
-        let mut by_id = conn
-            .prepare(&format!(
-                "SELECT {RECALL_COLUMNS} FROM episodes e JOIN sessions s ON s.id = e.session_id
-                 WHERE {RECALL_FILTER} AND e.id = ?4"
-            ))
-            .map_err(storage)?;
-        for hit in matched {
-            let found = by_id
-                .query_row(
-                    rusqlite::params![project, exclude_external_session, stamp, hit.episode_id],
-                    recalled_from_row,
-                )
-                .optional()
-                .map_err(storage)?;
-            candidates.extend(found);
-        }
-    }
-    let mut recent = conn
-        .prepare(&format!(
+    if query.trim().is_empty() {
+        let sql = format!(
             "SELECT {RECALL_COLUMNS} FROM episodes e JOIN sessions s ON s.id = e.session_id
              WHERE {RECALL_FILTER} ORDER BY e.rowid DESC LIMIT ?4"
-        ))
-        .map_err(storage)?;
-    let rows = recent
-        .query_map(
+        );
+        let recent = recalled_rows(
+            conn,
+            &sql,
             rusqlite::params![
                 project,
                 exclude_external_session,
                 stamp,
-                RECALL_CANDIDATE_POOL as i64
+                RECALL_CANDIDATE_POOL
             ],
-            recalled_from_row,
-        )
-        .map_err(storage)?;
-    for row in rows {
-        candidates.push(row.map_err(storage)?);
+        )?;
+        return Ok(spread_across_sessions(recent, limit));
     }
-    let mut out: Vec<RecalledEpisode> = Vec::new();
-    for candidate in candidates {
-        if out.len() >= limit {
-            break;
-        }
-        let duplicate = out.iter().any(|kept| {
-            kept.episode_id == candidate.episode_id || kept.abstract_text == candidate.abstract_text
-        });
-        if !duplicate {
-            out.push(candidate);
-        }
-    }
-    Ok(out)
+    let terms = crate::query_terms::salient_terms(query);
+    let Some(any_term) = crate::query_terms::any_of(&terms) else {
+        return Ok(Vec::new());
+    };
+    let sql = format!(
+        "SELECT {RECALL_COLUMNS} FROM episode_fts
+         JOIN episodes e ON e.id = episode_fts.episode_id
+         JOIN sessions s ON s.id = e.session_id
+         WHERE {RECALL_FILTER} AND episode_fts MATCH ?4
+         ORDER BY bm25(episode_fts), e.rowid DESC LIMIT ?5"
+    );
+    let matched = recalled_rows(
+        conn,
+        &sql,
+        rusqlite::params![
+            project,
+            exclude_external_session,
+            stamp,
+            format!("{{abstract summary}} : ({any_term})"),
+            RECALL_CANDIDATE_POOL
+        ],
+    )?;
+    let required = terms.len().min(MIN_MATCHED_TERMS);
+    let mut relevant: Vec<(usize, RecalledEpisode)> = matched
+        .into_iter()
+        .map(|episode| {
+            let matches = crate::query_terms::matched_term_count(&terms, &episode.summary);
+            (matches, episode)
+        })
+        .filter(|(matches, _)| *matches >= required)
+        .collect();
+    relevant.sort_by_key(|(matches, _)| std::cmp::Reverse(*matches));
+    let ranked = relevant.into_iter().map(|(_, episode)| episode).collect();
+    Ok(spread_across_sessions(ranked, limit))
+}
+
+fn recalled_rows(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<RecalledEpisode>, lam_core::LamError> {
+    let storage = |e: rusqlite::Error| lam_core::LamError::storage(e.to_string());
+    let mut stmt = conn.prepare(sql).map_err(storage)?;
+    let rows = stmt.query_map(params, recalled_from_row).map_err(storage)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(storage)
+}
+
+fn spread_across_sessions(ranked: Vec<RecalledEpisode>, limit: usize) -> Vec<RecalledEpisode> {
+    let mut abstracts = std::collections::HashSet::new();
+    let mut sessions = std::collections::HashSet::new();
+    let (first_per_session, rest): (Vec<_>, Vec<_>) = ranked
+        .into_iter()
+        .filter(|episode| abstracts.insert(episode.abstract_text.clone()))
+        .partition(|episode| sessions.insert(episode.session_id.clone()));
+    first_per_session
+        .into_iter()
+        .chain(rest)
+        .take(limit)
+        .collect()
 }
 
 fn search_episodes_fts(
@@ -352,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn recall_ranks_query_match_before_newer_episodes() {
+    fn recall_returns_only_relevant_episodes_for_a_query() {
         let mut conn = migrated_conn();
         let dir = tempfile::tempdir().expect("tempdir");
         for (session, message) in [
@@ -370,8 +379,34 @@ mod tests {
         let recalled = recall_episodes(&conn, &project_id, "staging credentials", "s-now", 2, at())
             .expect("recall");
 
-        assert_eq!(recalled.len(), 2);
+        assert_eq!(recalled.len(), 1);
         assert!(recalled[0].summary.contains("staging database credentials"));
-        assert!(recalled[1].summary.contains("linter"));
+        let generic =
+            recall_episodes(&conn, &project_id, "tiếp tục đi", "s-now", 2, at()).expect("recall");
+        assert!(generic.is_empty());
+    }
+
+    #[test]
+    fn recall_prefers_distinct_sessions_over_repeats_from_one() {
+        let mut conn = migrated_conn();
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (session, message) in [
+            ("s-1", "Kafka topic retention set to seven days"),
+            ("s-2", "Kafka topic partitions raised"),
+            ("s-2", "Kafka topic partitions raised to twelve"),
+        ] {
+            let mut stop = stop_event(session, dir.path(), message);
+            crate::capture::ingest_normalized(&mut conn, &mut stop, 365, at()).expect("ingest");
+        }
+        let project_id = crate::projects::resolve_existing_by_path(&conn, dir.path())
+            .expect("project")
+            .id;
+
+        for query in ["", "kafka topic"] {
+            let recalled =
+                recall_episodes(&conn, &project_id, query, "s-now", 2, at()).expect("recall");
+            assert_eq!(recalled.len(), 2);
+            assert_ne!(recalled[0].session_id, recalled[1].session_id);
+        }
     }
 }

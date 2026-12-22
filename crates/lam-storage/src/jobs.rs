@@ -150,7 +150,7 @@ pub fn lease_next(
     worker: &str,
     now: DateTime<Utc>,
     lease_ms: u64,
-    skip_ids: &[String],
+    skip_kinds: &[String],
 ) -> Result<Option<Job>, lam_core::LamError> {
     if worker.trim().is_empty() {
         return Err(lam_core::LamError::validation(
@@ -158,7 +158,7 @@ pub fn lease_next(
             "worker id must not be empty".to_string(),
         ));
     }
-    let skipped = serde_json::to_string(skip_ids).map_err(lam_core::LamError::from)?;
+    let skipped_kinds = serde_json::to_string(skip_kinds).map_err(lam_core::LamError::from)?;
     let tx = conn
         .transaction()
         .map_err(|e| lam_core::LamError::storage(e.to_string()))?;
@@ -167,9 +167,9 @@ pub fn lease_next(
             "SELECT id FROM maintenance_jobs
              WHERE ((state = 'pending' AND due_at <= ?1)
                 OR (state = 'leased' AND lease_until IS NOT NULL AND lease_until < ?1))
-               AND id NOT IN (SELECT value FROM json_each(?2))
+               AND kind NOT IN (SELECT value FROM json_each(?2))
              ORDER BY due_at ASC LIMIT 1",
-            rusqlite::params![now.to_rfc3339(), skipped],
+            rusqlite::params![now.to_rfc3339(), skipped_kinds],
             |row| row.get(0),
         )
         .optional()

@@ -264,7 +264,7 @@ fn run_context(
         let task = args.task.clone().unwrap_or_else(|| context_task(&event));
         let allowance = config.recall.auto_inject_max_tokens.min(1000);
         let mut response = lam_storage::build_context(&conn, &project.id, &task, allowance)?;
-        append_resume(
+        let resumed = append_resume(
             &conn,
             &project.id,
             &event,
@@ -273,7 +273,12 @@ fn run_context(
             now,
             &mut response,
         );
-        let rendered = lam_adapters::output::render_context(host, &response);
+        let nothing_recalled = response.items.is_empty() && !resumed;
+        let rendered = if nothing_recalled && event.event_type == "prompt.submit" {
+            lam_adapters::output::empty_output(host)
+        } else {
+            lam_adapters::output::render_context(host, &response)
+        };
         if as_json {
             let document = match &rendered {
                 lam_adapters::output::ContextOutput::Text(text) => {
@@ -345,9 +350,13 @@ fn append_resume(
     token_allowance: u32,
     now: chrono::DateTime<chrono::Utc>,
     response: &mut lam_core::ContextResponse,
-) {
-    let mut lines = pending_work_lines(conn, project_id);
+) -> bool {
     let session_start = task == lam_adapters::output::SESSION_START_TASK;
+    let mut lines = if session_start {
+        pending_work_lines(conn, project_id)
+    } else {
+        Vec::new()
+    };
     if session_start && response.items.is_empty() {
         lines.extend(known_memory_lines(conn, project_id));
     }
@@ -366,18 +375,13 @@ fn append_resume(
     }
     for episode in recalled {
         let day: String = episode.session_started_at.chars().take(10).collect();
-        let body = episode
-            .summary
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
         lines.push(format!(
             "- [{day}] {}",
-            truncate_lines(&body, RECALLED_EPISODE_CHARS)
+            lam_storage::focused_excerpt(&episode.summary, query, RECALLED_EPISODE_CHARS)
         ));
     }
     if lines.is_empty() {
-        return;
+        return false;
     }
     let mut context = if response.items.is_empty() {
         String::new()
@@ -394,6 +398,7 @@ fn append_resume(
     let context = context.trim_end().to_string();
     response.estimated_tokens = lam_core::estimate_tokens(&context);
     response.context = context;
+    true
 }
 
 const KNOWN_MEMORY_LIMIT: usize = 6;

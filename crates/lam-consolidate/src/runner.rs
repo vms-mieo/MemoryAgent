@@ -23,7 +23,7 @@ pub fn maintain(
     let started = Instant::now();
     let budget = std::time::Duration::from_millis(budget_ms.max(1));
     let mut outcome = MaintainOutcome::default();
-    let mut skipped_ids: Vec<String> = Vec::new();
+    let mut skipped_kinds: Vec<String> = Vec::new();
     loop {
         if started.elapsed() >= budget {
             outcome.budget_exceeded = true;
@@ -34,7 +34,7 @@ pub fn maintain(
             worker,
             chrono::Utc::now(),
             120_000,
-            &skipped_ids,
+            &skipped_kinds,
         ) {
             Ok(job) => job,
             Err(_) => break,
@@ -45,7 +45,7 @@ pub fn maintain(
         if let Some(kind) = only_kind {
             if job.kind != kind {
                 let _ = lam_storage::release(conn, &job.id, "skipped by kind filter");
-                skipped_ids.push(job.id.clone());
+                skipped_kinds.push(job.kind.clone());
                 continue;
             }
         }
@@ -59,7 +59,7 @@ pub fn maintain(
             }
             Ok(Err(e)) if e.code() == "E_REMOTE_DEFERRED" => {
                 outcome.deferred += 1;
-                skipped_ids.push(job.id.clone());
+                skipped_kinds.push(job.kind.clone());
                 let _ = lam_storage::release(conn, &job.id, &e.to_string());
             }
             Ok(Err(e)) => {

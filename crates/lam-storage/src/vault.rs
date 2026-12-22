@@ -468,20 +468,6 @@ fn document_text(conn: &rusqlite::Connection, doc_id: &str) -> Result<String, la
     Ok(out)
 }
 
-fn fallback_query(raw: &str) -> Option<String> {
-    let tokens: Vec<String> = raw
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .take(10)
-        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-        .collect();
-    if tokens.is_empty() {
-        None
-    } else {
-        Some(tokens.join(" OR "))
-    }
-}
-
 pub fn search_documents(
     conn: &rusqlite::Connection,
     project_id: &lam_core::ProjectId,
@@ -503,7 +489,7 @@ pub fn search_documents(
     }
     match search_documents_fts(conn, project_id, trimmed, limit as i64) {
         Ok(hits) if !hits.is_empty() => Ok(hits),
-        Ok(_) => match fallback_query(trimmed) {
+        Ok(_) => match crate::query_terms::fallback_query(trimmed) {
             Some(fallback) if fallback != trimmed => {
                 search_documents_fts(conn, project_id, &fallback, limit as i64)
             }
@@ -511,7 +497,7 @@ pub fn search_documents(
         },
         Err(e) if crate::db::is_retryable_message(&e.to_string()) => Err(e),
         Err(original) => {
-            if let Some(fallback) = fallback_query(trimmed) {
+            if let Some(fallback) = crate::query_terms::fallback_query(trimmed) {
                 search_documents_fts(conn, project_id, &fallback, limit as i64)
                     .map_err(|_| original)
             } else {
