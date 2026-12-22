@@ -178,7 +178,7 @@ fn remote_summary(paths: &lam_config::ResolvedPaths) -> serde_json::Value {
                 "model": config.models.extraction.model,
                 "allow_remote": config.models.extraction.allow_remote,
                 "api_key_env": config.models.extraction.api_key_env,
-                "enabled": config.models.extraction.provider == "openai-compatible",
+                "enabled": config.models.extraction.is_remote(),
             })
         })
         .unwrap_or(serde_json::json!({"enabled": false, "detail": "config unreadable"}))

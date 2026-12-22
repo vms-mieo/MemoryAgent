@@ -1,8 +1,12 @@
+pub mod claude_cli;
 pub mod embed;
 pub mod extract;
 #[cfg(feature = "remote-provider")]
 pub mod remote;
 
+pub use claude_cli::ClaudeCliExtractor;
+pub use claude_cli::HOOKS_OFF_ENV;
+pub use claude_cli::UNAVAILABLE;
 pub use embed::cosine_similarity;
 pub use embed::embedding_for;
 pub use embed::EmbedRequest;

@@ -23,6 +23,10 @@ pub fn triage(event: &lam_core::NormalizedEvent) -> Triage {
     }
 }
 
+pub(crate) fn is_file_edit(tool_name: &str) -> bool {
+    matches!(tool_name, "Edit" | "Write" | "MultiEdit")
+}
+
 fn triage_tool(event: &lam_core::NormalizedEvent) -> Triage {
     let tool_name = event
         .payload
@@ -52,7 +56,7 @@ fn triage_tool(event: &lam_core::NormalizedEvent) -> Triage {
             reason: "tool_failure",
         };
     }
-    if matches!(tool_name, "apply_patch" | "Edit" | "Write") && !response.trim().is_empty() {
+    if is_file_edit(tool_name) || (tool_name == "apply_patch" && !response.trim().is_empty()) {
         return Triage {
             store: true,
             reason: "file_change",

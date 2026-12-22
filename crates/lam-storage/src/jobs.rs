@@ -202,6 +202,51 @@ pub fn lease_next(
     Ok(Some(job))
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingEpisode {
+    pub job_id: String,
+    pub episode_id: String,
+    pub summary: String,
+}
+
+pub fn pending_extractions_in_session(
+    conn: &rusqlite::Connection,
+    session_id: &str,
+) -> Result<Vec<PendingEpisode>, lam_core::LamError> {
+    let storage = |e: rusqlite::Error| lam_core::LamError::storage(e.to_string());
+    let mut stmt = conn
+        .prepare(
+            "SELECT j.id, e.id, e.summary FROM episodes e
+             JOIN maintenance_jobs j ON j.input_ref = 'episode:' || e.id
+             WHERE e.session_id = ?1 AND j.kind = 'fact_extract' AND j.state = 'pending'
+             ORDER BY e.rowid",
+        )
+        .map_err(storage)?;
+    let rows = stmt
+        .query_map([session_id], |row| {
+            Ok(PendingEpisode {
+                job_id: row.get(0)?,
+                episode_id: row.get(1)?,
+                summary: row.get(2)?,
+            })
+        })
+        .map_err(storage)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(storage)
+}
+
+pub fn complete_pending(
+    conn: &rusqlite::Connection,
+    job_ids: &[String],
+) -> Result<usize, lam_core::LamError> {
+    let ids = serde_json::to_string(job_ids).map_err(lam_core::LamError::from)?;
+    conn.execute(
+        "UPDATE maintenance_jobs SET state = 'done', error = NULL
+         WHERE state = 'pending' AND id IN (SELECT value FROM json_each(?1))",
+        [ids],
+    )
+    .map_err(|e| lam_core::LamError::storage(e.to_string()))
+}
+
 pub fn heartbeat(
     conn: &rusqlite::Connection,
     job_id: &str,

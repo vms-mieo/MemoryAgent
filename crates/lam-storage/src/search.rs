@@ -184,6 +184,40 @@ fn search_with_fts(
     Ok(out)
 }
 
+pub fn memories_mentioning_file(
+    conn: &rusqlite::Connection,
+    project_id: &lam_core::ProjectId,
+    path: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>, lam_core::LamError> {
+    for phrase in crate::episode_lookup::file_phrases(path) {
+        let params = SearchParams {
+            project_id: *project_id,
+            query: phrase.clone(),
+            scope: None,
+            include_history: true,
+            limit: CONTEXT_CANDIDATE_POOL,
+        };
+        let found: Vec<SearchHit> =
+            search_with_fts(conn, &params, &phrase, CONTEXT_CANDIDATE_POOL as i64)?
+                .into_iter()
+                .filter(|hit| is_usable(hit.status))
+                .take(limit)
+                .collect();
+        if !found.is_empty() {
+            return Ok(found);
+        }
+    }
+    Ok(Vec::new())
+}
+
+fn is_usable(status: lam_core::MemoryStatus) -> bool {
+    matches!(
+        status,
+        lam_core::MemoryStatus::Verified | lam_core::MemoryStatus::Proposed
+    )
+}
+
 fn source_label(hit: &SearchHit) -> String {
     if hit.source_ref.is_empty() {
         return "unknown".to_string();
@@ -234,12 +268,7 @@ pub fn build_context(
     };
     let hits: Vec<SearchHit> = crate::query_terms::keep_relevant(&terms, hits, |hit| &hit.content)
         .into_iter()
-        .filter(|hit| {
-            matches!(
-                hit.status,
-                lam_core::MemoryStatus::Verified | lam_core::MemoryStatus::Proposed
-            )
-        })
+        .filter(|hit| is_usable(hit.status))
         .take(CONTEXT_ITEM_LIMIT)
         .collect();
     let policy = crate::policies::get_policy(conn, project_id)

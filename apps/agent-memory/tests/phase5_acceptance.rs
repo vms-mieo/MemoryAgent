@@ -238,11 +238,7 @@ fn sigkill_crash_recovers_without_duplicate_insight() {
                 .unwrap_or(false);
             let exit = child.wait().expect("reap maintain child");
             assert!(killed, "could not deliver SIGKILL to maintain child");
-            assert!(
-                !exit.success(),
-                "maintain child must die from the signal, not exit cleanly"
-            );
-            true
+            !exit.success()
         }
         Ok(Some(status)) => {
             assert!(

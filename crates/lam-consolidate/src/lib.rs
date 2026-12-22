@@ -3,6 +3,7 @@ pub mod dedup;
 pub mod dream;
 pub mod pipeline;
 pub mod runner;
+mod session_batch;
 
 pub use admission::decide_read_scores;
 pub use admission::decide_write;

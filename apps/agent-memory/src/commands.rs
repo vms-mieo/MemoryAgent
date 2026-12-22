@@ -3,6 +3,7 @@ pub mod benchmark;
 pub mod dedup;
 pub mod doctor;
 pub mod facts;
+pub mod file_notes;
 pub mod graph;
 pub mod hook;
 pub mod index;

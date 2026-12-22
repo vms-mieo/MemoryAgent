@@ -37,6 +37,9 @@ pub fn run(
     action: HookAction,
     as_json: bool,
 ) -> Result<(), lam_core::LamError> {
+    if std::env::var_os(lam_providers::HOOKS_OFF_ENV).is_some() {
+        return Ok(());
+    }
     match action {
         HookAction::Ingest(args) => run_ingest(home, args),
         HookAction::Context(args) => run_context(home, args, as_json),
@@ -109,7 +112,7 @@ fn ingest_with_paths(
             lam_storage::ingest_normalized(&mut conn, event, config.memory.episodic_ttl_days, now);
         match step {
             Ok(outcome) => {
-                enqueue_followups(&mut conn, event, &outcome, now);
+                enqueue_followups(&mut conn, &config, event, &outcome, now);
                 run_startup_maintenance(
                     &mut conn,
                     &config,
@@ -153,8 +156,11 @@ fn run_startup_maintenance(
     );
 }
 
+const SESSION_BATCH_DELAY_MS: u64 = 1_800_000;
+
 fn enqueue_followups(
     conn: &mut rusqlite::Connection,
+    config: &lam_config::Config,
     event: &lam_core::NormalizedEvent,
     outcome: &lam_storage::IngestOutcome,
     now: chrono::DateTime<chrono::Utc>,
@@ -166,8 +172,12 @@ fn enqueue_followups(
         return;
     };
     if event.event_type != "session.end" {
+        let delay_ms = match config.models.extraction.provider.as_str() {
+            "claude-cli" => SESSION_BATCH_DELAY_MS,
+            _ => 0,
+        };
         let input_ref = format!("episode:{episode_id}");
-        let _ = lam_storage::enqueue(conn, "fact_extract", &input_ref, 0, now);
+        let _ = lam_storage::enqueue(conn, "fact_extract", &input_ref, delay_ms, now);
     }
 }
 
@@ -187,7 +197,7 @@ fn spawn_background_maintain(paths: &lam_config::ResolvedPaths, config: &lam_con
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     let extraction = &config.models.extraction;
-    let remote_extraction = extraction.provider.trim() != "none" && extraction.allow_remote;
+    let remote_extraction = extraction.is_remote() && extraction.allow_remote;
     if config.maintenance.schedule != "hooks" || !remote_extraction {
         return;
     }
@@ -252,6 +262,14 @@ fn run_context(
             ));
         }
         let mut conn = lam_storage::open(&paths.db_file, config.storage.busy_timeout_ms.min(1500))?;
+        if input.event == "PreToolUse" {
+            let root = lam_storage::project_root_for(std::path::Path::new(&event.cwd));
+            let project = lam_storage::resolve_ref(&mut conn, &root.to_string_lossy(), now, false)?;
+            if let Some(notes) = super::file_notes::before_edit(&conn, &project.id, &event, now)? {
+                lam_adapters::output::emit(lam_adapters::output::before_tool_output(&notes));
+            }
+            return Ok(());
+        }
         run_startup_maintenance(
             &mut conn,
             &config,
@@ -339,6 +357,20 @@ fn is_human_prompt(event: &lam_core::NormalizedEvent) -> bool {
     event.event_type == "prompt.submit" && !excerpt.trim_start().starts_with('<')
 }
 
+pub(crate) const SHOW_HINT: &str = "full note: agent-memory session show <id>";
+const SHORT_ID_CHARS: usize = 8;
+
+pub(crate) fn episode_line(
+    episode: &lam_storage::RecalledEpisode,
+    query: &str,
+    limit: usize,
+) -> String {
+    let day: String = episode.session_started_at.chars().take(10).collect();
+    let id: String = episode.episode_id.chars().take(SHORT_ID_CHARS).collect();
+    let excerpt = lam_storage::focused_excerpt(&episode.summary, query, limit);
+    format!("- [{day}|{id}] {excerpt}")
+}
+
 const RECALLED_EPISODE_LIMIT: usize = 3;
 const RECALLED_EPISODE_CHARS: usize = 320;
 
@@ -371,14 +403,10 @@ fn append_resume(
     )
     .unwrap_or_default();
     if !recalled.is_empty() {
-        lines.push("Earlier sessions in this project:".to_string());
+        lines.push(format!("Earlier sessions in this project ({SHOW_HINT}):"));
     }
     for episode in recalled {
-        let day: String = episode.session_started_at.chars().take(10).collect();
-        lines.push(format!(
-            "- [{day}] {}",
-            lam_storage::focused_excerpt(&episode.summary, query, RECALLED_EPISODE_CHARS)
-        ));
+        lines.push(episode_line(&episode, query, RECALLED_EPISODE_CHARS));
     }
     if lines.is_empty() {
         return false;

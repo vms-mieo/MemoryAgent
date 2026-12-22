@@ -24,6 +24,7 @@ fn claude_plan() -> Vec<(&'static str, &'static str, u64)> {
     vec![
         ("SessionStart", "context", 10),
         ("UserPromptSubmit", "context", 10),
+        ("PreToolUse", "context", 5),
         ("PostToolUse", "ingest", 10),
         ("PreCompact", "ingest", 10),
         ("Stop", "ingest", 10),
@@ -48,7 +49,8 @@ pub fn install_claude(target: &Target) -> Result<InstallReport, lam_core::LamErr
     ensure_hooks_object(&mut settings);
     for (event, sub, timeout) in claude_plan() {
         let command = hook_command(target, sub, "claude-code", event);
-        if merge_hook_handler(&mut settings, event, &command, timeout, None) {
+        let matcher = (event == "PreToolUse").then_some("Edit|Write|MultiEdit");
+        if merge_hook_handler(&mut settings, event, &command, timeout, matcher) {
             report.changed = true;
         }
     }

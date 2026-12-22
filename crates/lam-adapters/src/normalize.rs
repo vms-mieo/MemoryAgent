@@ -276,7 +276,14 @@ fn build_payload(
                 .unwrap_or_else(|| "unknown".to_string());
             payload.insert("tool_name".to_string(), serde_json::json!(tool_name));
             if let Some(tool_input) = input.value.get("tool_input") {
-                payload.insert("tool_input".to_string(), tool_input.clone());
+                let edited = tool_input
+                    .get("file_path")
+                    .filter(|_| crate::triage::is_file_edit(&tool_name));
+                let kept = match edited {
+                    Some(path) => serde_json::json!({ "file_path": path }),
+                    None => tool_input.clone(),
+                };
+                payload.insert("tool_input".to_string(), kept);
             }
             if let Some(response) = response_text_of(input) {
                 payload.insert("tool_response".to_string(), serde_json::json!(response));

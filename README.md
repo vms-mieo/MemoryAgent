@@ -50,6 +50,30 @@ agent-memory export --project . --format jsonl --output backup.jsonl
 agent-memory project policy --project . --capture on --sensitivity standard
 ```
 
+## Recall and extraction
+
+- Recalled notes carry a short id; `agent-memory session show <id>` prints the full
+  note plus the ones before and after it.
+- Before the first Edit or Write of a file in a Claude Code session, the `PreToolUse`
+  hook shows earlier notes that mention that file. It never blocks the edit.
+- `provider = "claude-cli"` extracts long-term memories through the local `claude`
+  command, so no API key is needed. It sends redacted session notes to Anthropic, only
+  for Claude Code sessions, and needs `allow_remote = true`:
+
+```toml
+[models.extraction]
+provider = "claude-cli"
+model = "haiku"
+endpoint = "https://api.anthropic.com"
+allow_remote = true
+timeout_ms = 60000
+auto_download = false
+```
+
+Notes from one session are sent together. Jobs stay pending when the CLI is
+unavailable or out of quota. Extraction runs on `agent-memory maintain`, or in the
+background with `[maintenance] schedule = "hooks"`.
+
 ## Workspace
 
 - `crates/lam-core`: typed entities, errors, JSON schemas, clocks, fixtures

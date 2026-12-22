@@ -23,7 +23,7 @@ pub struct ExtractorChoice {
 
 impl ExtractorChoice {
     pub fn is_remote(&self) -> bool {
-        self.provider == "openai-compatible"
+        matches!(self.provider.as_str(), "openai-compatible" | "claude-cli")
     }
 }
 
@@ -197,6 +197,17 @@ pub fn handle_fact_extract(
             ));
         }
     }
+    if let Some(choice) = ctx
+        .extractor
+        .as_ref()
+        .filter(|choice| choice.provider == "claude-cli")
+    {
+        let batch =
+            crate::session_batch::extract(conn, choice, project_id, session_ref, &episodes)?;
+        store_candidate_batch(conn, project_id, actor, now, ctx, &mut outcome, batch.found)?;
+        lam_storage::complete_pending(conn, &batch.covered_jobs)?;
+        return Ok(outcome);
+    }
     for (episode_id, summary) in &episodes {
         let mut batch = extract_candidates(summary, episode_id);
         if let Some(choice) = &ctx.extractor {
@@ -309,12 +320,12 @@ fn store_candidate_batch(
 }
 
 #[derive(Debug, Clone)]
-struct CandidateFact {
+pub(crate) struct CandidateFact {
     kind: String,
     statement: String,
     confidence: f64,
     epistemic: String,
-    sources: Vec<String>,
+    pub(crate) sources: Vec<String>,
     triple: Option<(String, String, String)>,
 }
 
@@ -412,7 +423,7 @@ fn record_remote_attempt(
     }
 }
 
-fn run_configured_extractor(
+pub(crate) fn run_configured_extractor(
     conn: &rusqlite::Connection,
     choice: &ExtractorChoice,
     text: &str,
@@ -450,6 +461,12 @@ fn run_configured_extractor(
                 .last_remote_failure()
                 .unwrap_or_else(|| "unknown".to_string());
             record_remote_attempt(conn, extractor.as_ref(), format!("fallback:{reason}"));
+            if reason == lam_providers::UNAVAILABLE {
+                return Err(lam_core::LamError::validation(
+                    "E_REMOTE_DEFERRED",
+                    "claude cli unavailable; jobs stay pending".to_string(),
+                ));
+            }
             if remote_failure_transient(&reason) {
                 return Err(e);
             }

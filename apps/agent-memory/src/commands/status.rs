@@ -43,7 +43,7 @@ pub fn run(home: Option<PathBuf>, as_json: bool) -> Result<(), lam_core::LamErro
         .and_then(|text| lam_config::Config::from_toml_str(&text).ok())
         .map(|config| {
             let provider = config.models.extraction.provider.clone();
-            let enabled = provider == "openai-compatible";
+            let enabled = config.models.extraction.is_remote();
             serde_json::json!({
                 "provider": provider,
                 "model": config.models.extraction.model,

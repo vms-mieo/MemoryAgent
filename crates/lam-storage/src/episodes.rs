@@ -62,8 +62,8 @@ pub struct RecalledEpisode {
 }
 
 const RECALL_CANDIDATE_POOL: i64 = 40;
-const RECALL_COLUMNS: &str = "e.id, e.abstract, e.summary, e.topics, s.started_at, s.id";
-const RECALL_FILTER: &str = "s.project_id = ?1
+pub(crate) const RECALL_COLUMNS: &str = "e.id, e.abstract, e.summary, e.topics, s.started_at, s.id";
+pub(crate) const RECALL_FILTER: &str = "s.project_id = ?1
                AND e.topics <> 'session-end'
                AND e.summary NOT LIKE 'session.% recorded'
                AND COALESCE(s.external_session_id, '') <> ?2
@@ -133,7 +133,7 @@ pub fn recall_episodes(
     Ok(spread_across_sessions(ranked, limit))
 }
 
-fn recalled_rows(
+pub(crate) fn recalled_rows(
     conn: &rusqlite::Connection,
     sql: &str,
     params: impl rusqlite::Params,
@@ -144,7 +144,10 @@ fn recalled_rows(
     rows.collect::<Result<Vec<_>, _>>().map_err(storage)
 }
 
-fn spread_across_sessions(ranked: Vec<RecalledEpisode>, limit: usize) -> Vec<RecalledEpisode> {
+pub(crate) fn spread_across_sessions(
+    ranked: Vec<RecalledEpisode>,
+    limit: usize,
+) -> Vec<RecalledEpisode> {
     let mut abstracts = std::collections::HashSet::new();
     let mut sessions = std::collections::HashSet::new();
     let (first_per_session, rest): (Vec<_>, Vec<_>) = ranked

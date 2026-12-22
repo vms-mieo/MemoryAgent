@@ -5,12 +5,18 @@ use std::path::PathBuf;
 #[derive(Debug, Subcommand)]
 pub enum SessionAction {
     Resume(ResumeArgs),
+    Show(ShowArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct ResumeArgs {
     #[arg(long)]
     pub project: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ShowArgs {
+    pub id: String,
 }
 
 pub fn run(
@@ -20,7 +26,37 @@ pub fn run(
 ) -> Result<(), lam_core::LamError> {
     match action {
         SessionAction::Resume(args) => run_resume(home, args, as_json),
+        SessionAction::Show(args) => run_show(home, args, as_json),
     }
+}
+
+fn run_show(
+    home: Option<PathBuf>,
+    args: ShowArgs,
+    as_json: bool,
+) -> Result<(), lam_core::LamError> {
+    let (conn, _) = crate::commands::open_existing(&home)?;
+    for episode in lam_storage::episode_with_neighbors(&conn, &args.id)? {
+        let requested = episode.episode_id.starts_with(args.id.trim());
+        if as_json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "id": episode.episode_id,
+                    "requested": requested,
+                    "session_id": episode.session_id,
+                    "started_at": episode.session_started_at,
+                    "summary": episode.summary,
+                })
+            );
+        } else if requested {
+            println!("== {}\n{}", episode.episode_id, episode.summary);
+        } else {
+            let brief = lam_storage::focused_excerpt(&episode.summary, "", 160);
+            println!("-- {} {brief}", episode.episode_id);
+        }
+    }
+    Ok(())
 }
 
 fn run_resume(

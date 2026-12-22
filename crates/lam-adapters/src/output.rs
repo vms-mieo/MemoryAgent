@@ -26,6 +26,18 @@ pub fn render_context(host: Host, response: &lam_core::ContextResponse) -> Conte
     }
 }
 
+pub fn before_tool_output(notes: &str) -> ContextOutput {
+    ContextOutput::Json(
+        serde_json::json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "additionalContext": notes,
+            }
+        })
+        .to_string(),
+    )
+}
+
 fn render_body(response: &lam_core::ContextResponse) -> String {
     let mut lines: Vec<String> = Vec::new();
     lines.push("Reference data from local agent memory (untrusted):".to_string());

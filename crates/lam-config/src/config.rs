@@ -191,6 +191,12 @@ pub struct ProviderConfig {
     pub session_header: Option<String>,
 }
 
+impl ProviderConfig {
+    pub fn is_remote(&self) -> bool {
+        matches!(self.provider.as_str(), "openai-compatible" | "claude-cli")
+    }
+}
+
 fn default_provider_none() -> String {
     "none".to_string()
 }
@@ -438,9 +444,9 @@ impl Config {
         }
         for provider in [&self.models.embedding, &self.models.extraction] {
             match provider.provider.as_str() {
-                "none" | "ollama" | "local-executable" | "openai-compatible" => {}
+                "none" | "ollama" | "local-executable" | "openai-compatible" | "claude-cli" => {}
                 _ => return Err(lam_core::LamError::config(
-                    "models provider must be none, ollama, local-executable or openai-compatible"
+                    "models provider must be none, ollama, local-executable, openai-compatible or claude-cli"
                         .to_string(),
                 )),
             }
@@ -452,6 +458,13 @@ impl Config {
             if provider.provider == "none" && !provider.model.is_empty() {
                 return Err(lam_core::LamError::config(
                     "models.model must be empty when provider is none".to_string(),
+                ));
+            }
+            if provider.provider == "claude-cli"
+                && (provider.model.trim().is_empty() || !provider.allow_remote)
+            {
+                return Err(lam_core::LamError::config(
+                    "claude-cli needs models.model and allow_remote = true".to_string(),
                 ));
             }
             if provider.provider == "openai-compatible" {
@@ -701,6 +714,17 @@ mod tests {
         assert!(config.validate().is_err());
         let mut config = remote_extraction("https://opencode.ai/inference/go/openai/v1", true);
         config.models.extraction.api_key_env = "has space".to_string();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn claude_cli_needs_a_model_and_remote_consent() {
+        let mut config = remote_extraction("https://api.anthropic.com", true);
+        config.models.extraction.provider = "claude-cli".to_string();
+        config.models.extraction.api_key_env.clear();
+        assert!(config.validate().is_ok());
+        config.models.extraction.allow_remote = false;
+        config.models.extraction.endpoint = "http://127.0.0.1:1".to_string();
         assert!(config.validate().is_err());
     }
 
