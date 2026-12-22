@@ -160,6 +160,9 @@ fn install_host(
         lam_adapters::Host::ClaudeCode => lam_adapters::install::install_claude(target),
         lam_adapters::Host::OpenCode => lam_adapters::install::install_opencode(target),
         lam_adapters::Host::Hermes => lam_adapters::install::install_hermes(target),
+        lam_adapters::Host::Pi | lam_adapters::Host::Omp => {
+            lam_adapters::install::install_pi(host, target)
+        }
     }
 }
 
@@ -172,6 +175,9 @@ fn uninstall_host(
         lam_adapters::Host::ClaudeCode => lam_adapters::install::uninstall_claude(target),
         lam_adapters::Host::OpenCode => lam_adapters::install::uninstall_opencode(target),
         lam_adapters::Host::Hermes => lam_adapters::install::uninstall_hermes(target),
+        lam_adapters::Host::Pi | lam_adapters::Host::Omp => {
+            lam_adapters::install::uninstall_pi(host, target)
+        }
     }
 }
 
@@ -184,6 +190,9 @@ fn status_host(
         lam_adapters::Host::ClaudeCode => lam_adapters::install::status_claude(target),
         lam_adapters::Host::OpenCode => lam_adapters::install::status_opencode(target),
         lam_adapters::Host::Hermes => lam_adapters::install::status_hermes(target),
+        lam_adapters::Host::Pi | lam_adapters::Host::Omp => {
+            lam_adapters::install::status_pi(host, target)
+        }
     }
 }
 

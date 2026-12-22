@@ -24,7 +24,10 @@ pub fn triage(event: &lam_core::NormalizedEvent) -> Triage {
 }
 
 pub(crate) fn is_file_edit(tool_name: &str) -> bool {
-    matches!(tool_name, "Edit" | "Write" | "MultiEdit")
+    matches!(
+        tool_name.to_ascii_lowercase().as_str(),
+        "edit" | "write" | "multiedit" | "write_file" | "patch"
+    )
 }
 
 fn triage_tool(event: &lam_core::NormalizedEvent) -> Triage {

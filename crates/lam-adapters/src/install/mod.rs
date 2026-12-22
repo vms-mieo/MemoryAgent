@@ -4,6 +4,7 @@ pub mod common;
 pub mod detect;
 pub mod hermes;
 pub mod opencode;
+pub mod pi;
 
 pub use claude::install_claude;
 pub use claude::status_claude;
@@ -29,3 +30,6 @@ pub use opencode::status_opencode;
 pub use opencode::uninstall_opencode;
 pub use opencode::OPENCODE_PLUGIN_FILE;
 pub use opencode::OPENCODE_PLUGIN_TEMPLATE;
+pub use pi::install_pi;
+pub use pi::status_pi;
+pub use pi::uninstall_pi;

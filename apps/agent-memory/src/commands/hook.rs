@@ -48,15 +48,15 @@ pub fn run(
 
 fn read_stdin_capped() -> Result<Vec<u8>, lam_core::LamError> {
     use std::io::Read;
-    let mut bounded = std::io::stdin().take(1_048_577);
+    let mut bounded = std::io::stdin().take(lam_adapters::MAX_HOOK_INPUT_BYTES + 1);
     let mut raw = Vec::new();
     bounded
         .read_to_end(&mut raw)
         .map_err(|e| lam_core::LamError::io(e.to_string()))?;
-    if raw.len() > 1_048_576 {
+    if raw.len() as u64 > lam_adapters::MAX_HOOK_INPUT_BYTES {
         return Err(lam_core::LamError::validation(
             "E_HOOK_INPUT_TOO_LARGE",
-            "hook input exceeds 1MiB".to_string(),
+            "hook input exceeds 16MiB".to_string(),
         ));
     }
     Ok(raw)
@@ -368,7 +368,7 @@ pub(crate) fn episode_line(
     let day: String = episode.session_started_at.chars().take(10).collect();
     let id: String = episode.episode_id.chars().take(SHORT_ID_CHARS).collect();
     let excerpt = lam_storage::focused_excerpt(&episode.summary, query, limit);
-    format!("- [{day}|{id}] {excerpt}")
+    format!("- [{day}|{id}|{}] {excerpt}", episode.agent_kind)
 }
 
 const RECALLED_EPISODE_LIMIT: usize = 3;

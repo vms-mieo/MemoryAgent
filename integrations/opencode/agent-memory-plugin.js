@@ -4,7 +4,7 @@ const HOOK_TIMEOUT_MS = 1500;
 const RECALL_THROTTLE_MS = 60000;
 const MAX_PART_CHARS = 8000;
 
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 
 function pickSession(candidates) {
   for (const candidate of candidates) {
@@ -83,7 +83,7 @@ function isOwnMemoryTool(tool) {
   return name.indexOf("memory") !== -1 && (name.indexOf("agent") !== -1 || name.indexOf("memory_") === 0 || name.indexOf("memory-") === 0);
 }
 
-export const AgentMemoryPlugin = async ({ directory, worktree }) => {
+const serverV1 = async ({ directory, worktree }) => {
   const cwd = worktree || directory || process.cwd();
   let sessionId = "";
   let briefed = false;
@@ -208,3 +208,111 @@ export const AgentMemoryPlugin = async ({ directory, worktree }) => {
     },
   };
 };
+
+function runHookAsync(sub, event, fields) {
+  return new Promise((resolve) => {
+    try {
+      const argv = ["--home", LAM_HOME, "hook", sub, "--host", "opencode", "--event", event];
+      const child = execFile(LAM_BIN, argv, { timeout: 3000, maxBuffer: 65536 }, (error, stdout) =>
+        resolve(error ? "" : stdout),
+      );
+      child.stdin.on("error", () => {});
+      child.stdin.end(JSON.stringify({ event, ...fields }));
+    } catch {
+      resolve("");
+    }
+  });
+}
+
+const MAX_REMEMBERED_PROMPTS = 500;
+
+async function setupV2(ctx) {
+  const cwd = ctx.location.directory;
+  const sessions = new Map();
+  const notesByMessage = new Map();
+
+  const trackedSession = async (sessionID) => {
+    if (!sessions.has(sessionID)) {
+      const info = await ctx.session.get({ sessionID }).catch(() => undefined);
+      sessions.set(sessionID, { isChild: Boolean(info?.parentID), briefed: false, lastText: "" });
+    }
+    return sessions.get(sessionID);
+  };
+
+  await ctx.session.hook("prompt", async (event) => {
+    try {
+      const session = await trackedSession(event.sessionID);
+      if (session.isChild) return;
+      const base = { sessionId: event.sessionID, cwd };
+      const outputs = [];
+      if (!session.briefed) {
+        session.briefed = true;
+        outputs.push(parseContextText(await runHookAsync("context", "session.created", base)));
+      }
+      const prompt = safeString(event.prompt?.text, MAX_PART_CHARS);
+      if (prompt !== "") {
+        const payload = { prompt };
+        outputs.push(parseContextText(await runHookAsync("context", "chat.message", { ...base, payload })));
+      }
+      const notes = outputs.filter((text) => text !== "").join("\n\n");
+      if (notes === "") return;
+      notesByMessage.set(event.messageID, notes);
+      if (notesByMessage.size > MAX_REMEMBERED_PROMPTS) {
+        notesByMessage.delete(notesByMessage.keys().next().value);
+      }
+    } catch {
+    }
+  });
+
+  await ctx.session.hook("context", (event) => {
+    if (!Array.isArray(event.messages)) return;
+    event.messages = event.messages.map((message) => {
+      const notes = notesByMessage.get(message.id);
+      if (notes === undefined || message.role !== "user" || !Array.isArray(message.content)) {
+        return message;
+      }
+      return { ...message, content: [...message.content, { type: "text", text: notes }] };
+    });
+  });
+
+  await ctx.tool.hook("execute.after", async (event) => {
+    const session = sessions.get(event.sessionID);
+    if (!session || session.isChild || isOwnMemoryTool(event.tool)) return;
+    const output = (event.result?.content || [])
+      .filter((part) => part?.type === "text")
+      .map((part) => part.text)
+      .join("\n");
+    const exitCode = event.result?.metadata?.exit;
+    await runHookAsync("ingest", "tool.execute.after", {
+      sessionId: event.sessionID,
+      cwd,
+      tool_name: event.tool,
+      tool_use_id: event.id,
+      tool_input: event.input,
+      tool_response: { output: safeString(output, 2000), exit_code: exitCode },
+    });
+  });
+
+  const controller = new AbortController();
+  const listen = async () => {
+    for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
+      const session = sessions.get(event.data?.sessionID);
+      if (!session || session.isChild) continue;
+      if (event.type === "session.text.ended") {
+        session.lastText = safeString(event.data.text, MAX_PART_CHARS) || session.lastText;
+      } else if (event.type === "session.execution.succeeded" && session.lastText !== "") {
+        const message = session.lastText;
+        session.lastText = "";
+        await runHookAsync("ingest", event.type, {
+          sessionId: event.data.sessionID,
+          cwd,
+          last_assistant_message: message,
+        });
+      }
+    }
+  };
+  listen().catch(() => {});
+  return async () => controller.abort();
+}
+
+export default { id: "agent-memory", setup: setupV2, server: serverV1 };

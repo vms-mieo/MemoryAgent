@@ -25,7 +25,8 @@ sh scripts/uninstall.sh --prefix ~/.local
 ```
 
 The installer detects which agent hosts are present (`~/.codex`,
-`~/.claude`, `~/.config/opencode`, `~/.hermes`, or their binaries on `PATH`)
+`~/.claude`, `~/.config/opencode`, `~/.hermes`, `~/.pi`, `~/.omp`, or their
+binaries on `PATH`)
 and wires hooks plus the `agent-memory` MCP server into each one
 automatically. Pass `--no-integrate` to skip that step, or
 `--hosts codex,claude-code` to limit it. Idempotent: rerun any time; every
@@ -49,6 +50,28 @@ agent-memory backup create
 agent-memory export --project . --format jsonl --output backup.jsonl
 agent-memory project policy --project . --capture on --sensitivity standard
 ```
+
+## Shared memory between agents
+
+All agents on the machine use one database, grouped by project folder, so each agent
+sees what the others did. Recalled notes name their agent, for example
+`[2026-12-22|1a2b3c4d|codex]`.
+
+| Agent | Recall and capture |
+|---|---|
+| Claude Code, Codex, Hermes | hooks |
+| OpenCode 1 and 2 | plugin |
+| Pi, OMP | extension |
+| Any other MCP client | MCP tools `memory_context`, `session_note`, `memory_save` |
+
+For another MCP client, register this stdio server:
+
+```json
+{"mcpServers": {"agent-memory": {"command": "agent-memory", "args": ["mcp"]}}}
+```
+
+MCP-only agents can read notes and save memories, but their sessions are not
+captured automatically. Hermes asks once before it runs new hooks; answer yes.
 
 ## Recall and extraction
 

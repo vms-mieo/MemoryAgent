@@ -12,6 +12,7 @@ pub use install::Target;
 
 pub use native::Host;
 pub use native::NativeInput;
+pub use native::MAX_HOOK_INPUT_BYTES;
 pub use normalize::normalize;
 pub use output::SESSION_START_TASK;
 pub use redact::sanitize_payload;

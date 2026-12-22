@@ -27,6 +27,11 @@ pub fn detect_hosts(inputs: DetectInputs<'_>) -> Vec<DetectedHost> {
             }
             Host::OpenCode => opencode_config_present(inputs.home, inputs.xdg_config_home),
             Host::Hermes => hermes_config_present(inputs.home, inputs.hermes_home),
+            Host::Pi | Host::Omp => inputs
+                .home
+                .join(format!(".{}", host.as_str()))
+                .join("agent")
+                .is_dir(),
         };
         let binary_present = binary_on_path(host.binary_name(), inputs.path);
         if config_present || binary_present {

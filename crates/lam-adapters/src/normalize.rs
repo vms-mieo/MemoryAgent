@@ -11,7 +11,9 @@ pub fn normalize(
 ) -> Result<lam_core::NormalizedEvent, lam_core::LamError> {
     let event_type = normalize_event_type(input)?;
     let cwd = match input.host {
-        Host::Codex | Host::ClaudeCode | Host::Hermes => input.get_str(&["cwd"]),
+        Host::Codex | Host::ClaudeCode | Host::Hermes | Host::Pi | Host::Omp => {
+            input.get_str(&["cwd"])
+        }
         Host::OpenCode => input.get_str(&["cwd", "directory", "worktree"]),
     }
     .ok_or_else(|| {
@@ -76,7 +78,7 @@ fn normalize_event_type(input: &NativeInput) -> Result<String, lam_core::LamErro
             "Interrupt" => "session.interrupt",
             _ => "agent.unknown",
         },
-        Host::ClaudeCode => match input.event.as_str() {
+        Host::ClaudeCode | Host::Pi | Host::Omp => match input.event.as_str() {
             "SessionStart" => "session.start",
             "SessionEnd" => "session.end",
             "PreCompact" => "session.checkpoint",
@@ -92,6 +94,7 @@ fn normalize_event_type(input: &NativeInput) -> Result<String, lam_core::LamErro
             "session.created" => "session.start",
             "session.compacted" | "experimental.session.compacting" => "session.checkpoint",
             "session.idle" => "session.idle",
+            "session.execution.succeeded" => "session.stop",
             "tool.execute.after" | "file.edited" => "tool.use",
             "chat.message" => "prompt.submit",
             "session.updated" => "agent.session_updated",
@@ -112,7 +115,9 @@ fn normalize_event_type(input: &NativeInput) -> Result<String, lam_core::LamErro
 
 fn session_identity(input: &NativeInput) -> (String, bool) {
     let keys: &[&str] = match input.host {
-        Host::Codex | Host::ClaudeCode | Host::Hermes => &["session_id", "parent_session_id"],
+        Host::Codex | Host::ClaudeCode | Host::Hermes | Host::Pi | Host::Omp => {
+            &["session_id", "parent_session_id"]
+        }
         Host::OpenCode => &["sessionId", "session_id", "sessionID"],
     };
     if let Some(found) = input.get_str(keys) {
@@ -278,6 +283,8 @@ fn build_payload(
             if let Some(tool_input) = input.value.get("tool_input") {
                 let edited = tool_input
                     .get("file_path")
+                    .or_else(|| tool_input.get("filePath"))
+                    .or_else(|| tool_input.get("path"))
                     .filter(|_| crate::triage::is_file_edit(&tool_name));
                 let kept = match edited {
                     Some(path) => serde_json::json!({ "file_path": path }),

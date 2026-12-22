@@ -264,3 +264,47 @@ fn first_edit_of_a_file_brings_earlier_notes_and_ids_open_the_full_note() {
         0
     );
 }
+
+#[test]
+fn every_agent_sees_the_notes_of_the_others() {
+    let sandbox = Sandbox::new();
+    let hosts = ["claude-code", "codex", "hermes", "pi", "omp", "opencode"];
+    for host in hosts {
+        let message = format!("Gateway timeout fixed by {host} in the proxy config");
+        let (event, key) = match host {
+            "opencode" => ("session.execution.succeeded", "event"),
+            "hermes" => ("post_llm_call", "hook_event_name"),
+            _ => ("Stop", "hook_event_name"),
+        };
+        let input = serde_json::json!({
+            key: event,
+            "session_id": format!("s-{host}"),
+            "cwd": sandbox.project(),
+            "last_assistant_message": message,
+        });
+        let args = ["hook", "ingest", "--host", host, "--event", event];
+        assert!(sandbox.run(&args, &input.to_string(), &[]).status.success());
+    }
+    for host in hosts {
+        let (event, key) = match host {
+            "opencode" => ("chat.message", "event"),
+            "hermes" => ("pre_llm_call", "hook_event_name"),
+            _ => ("UserPromptSubmit", "hook_event_name"),
+        };
+        let input = serde_json::json!({
+            key: event,
+            "session_id": format!("s-{host}"),
+            "cwd": sandbox.project(),
+            "prompt": "gateway timeout proxy",
+        });
+        let args = ["hook", "context", "--host", host, "--event", event];
+        let output = sandbox.run(&args, &input.to_string(), &[]);
+        let text = String::from_utf8_lossy(&output.stdout).to_string();
+        let others = hosts
+            .iter()
+            .filter(|other| text.contains(&format!("|{other}]")))
+            .count();
+        assert_eq!(others, 3, "{host} got: {text}");
+        assert!(!text.contains(&format!("|{host}]")));
+    }
+}

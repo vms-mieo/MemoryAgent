@@ -1,15 +1,26 @@
 use std::str::FromStr;
 
+pub const MAX_HOOK_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Host {
     Codex,
     ClaudeCode,
     OpenCode,
     Hermes,
+    Pi,
+    Omp,
 }
 
 impl Host {
-    pub const ALL: [Host; 4] = [Host::Codex, Host::ClaudeCode, Host::OpenCode, Host::Hermes];
+    pub const ALL: [Host; 6] = [
+        Host::Codex,
+        Host::ClaudeCode,
+        Host::OpenCode,
+        Host::Hermes,
+        Host::Pi,
+        Host::Omp,
+    ];
 
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -17,6 +28,8 @@ impl Host {
             Host::ClaudeCode => "claude-code",
             Host::OpenCode => "opencode",
             Host::Hermes => "hermes",
+            Host::Pi => "pi",
+            Host::Omp => "omp",
         }
     }
 
@@ -26,6 +39,8 @@ impl Host {
             Host::ClaudeCode => "claude",
             Host::OpenCode => "opencode",
             Host::Hermes => "hermes",
+            Host::Pi => "pi",
+            Host::Omp => "omp",
         }
     }
 
@@ -45,7 +60,7 @@ impl Host {
                 "Stop",
                 "Interrupt",
             ],
-            Host::ClaudeCode => &[
+            Host::ClaudeCode | Host::Pi | Host::Omp => &[
                 "SessionStart",
                 "SessionEnd",
                 "UserPromptSubmit",
@@ -60,6 +75,7 @@ impl Host {
             Host::OpenCode => &[
                 "session.created",
                 "session.idle",
+                "session.execution.succeeded",
                 "session.compacted",
                 "session.updated",
                 "tool.execute.after",
@@ -90,6 +106,8 @@ impl FromStr for Host {
             "claude" | "claude-code" | "claude_code" => Ok(Host::ClaudeCode),
             "opencode" | "open-code" => Ok(Host::OpenCode),
             "hermes" => Ok(Host::Hermes),
+            "pi" => Ok(Host::Pi),
+            "omp" => Ok(Host::Omp),
             _ => Err(lam_core::LamError::validation(
                 "E_HOST_INVALID",
                 format!("unknown host: {s}"),
@@ -107,10 +125,10 @@ pub struct NativeInput {
 
 impl NativeInput {
     pub fn parse(host: Host, raw: &[u8]) -> Result<Self, lam_core::LamError> {
-        if raw.len() > 1_048_576 {
+        if raw.len() as u64 > MAX_HOOK_INPUT_BYTES {
             return Err(lam_core::LamError::validation(
                 "E_HOOK_INPUT_TOO_LARGE",
-                "hook input exceeds 1MiB".to_string(),
+                "hook input exceeds 16MiB".to_string(),
             ));
         }
         let value: serde_json::Value = serde_json::from_slice(raw).map_err(|e| {
@@ -120,7 +138,7 @@ impl NativeInput {
             )
         })?;
         let event = match host {
-            Host::Codex | Host::ClaudeCode | Host::Hermes => value
+            Host::Codex | Host::ClaudeCode | Host::Hermes | Host::Pi | Host::Omp => value
                 .get("hook_event_name")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")

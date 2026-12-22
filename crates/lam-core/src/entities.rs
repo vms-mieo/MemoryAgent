@@ -109,6 +109,9 @@ pub enum AgentKind {
     Codex,
     ClaudeCode,
     Opencode,
+    Hermes,
+    Pi,
+    Omp,
     Cli,
 }
 
@@ -118,6 +121,9 @@ impl AgentKind {
             AgentKind::Codex => "codex",
             AgentKind::ClaudeCode => "claude-code",
             AgentKind::Opencode => "opencode",
+            AgentKind::Hermes => "hermes",
+            AgentKind::Pi => "pi",
+            AgentKind::Omp => "omp",
             AgentKind::Cli => "cli",
         }
     }
@@ -130,6 +136,9 @@ impl std::str::FromStr for AgentKind {
             "codex" => Ok(AgentKind::Codex),
             "claude-code" => Ok(AgentKind::ClaudeCode),
             "opencode" => Ok(AgentKind::Opencode),
+            "hermes" => Ok(AgentKind::Hermes),
+            "pi" => Ok(AgentKind::Pi),
+            "omp" => Ok(AgentKind::Omp),
             "cli" => Ok(AgentKind::Cli),
             _ => Err(crate::error::LamError::validation(
                 "E_AGENT_KIND_INVALID",

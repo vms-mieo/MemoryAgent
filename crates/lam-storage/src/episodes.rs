@@ -59,10 +59,12 @@ pub struct RecalledEpisode {
     pub topics: String,
     pub session_started_at: String,
     pub session_id: String,
+    pub agent_kind: String,
 }
 
 const RECALL_CANDIDATE_POOL: i64 = 40;
-pub(crate) const RECALL_COLUMNS: &str = "e.id, e.abstract, e.summary, e.topics, s.started_at, s.id";
+pub(crate) const RECALL_COLUMNS: &str =
+    "e.id, e.abstract, e.summary, e.topics, s.started_at, s.id, s.agent_kind";
 pub(crate) const RECALL_FILTER: &str = "s.project_id = ?1
                AND e.topics <> 'session-end'
                AND e.summary NOT LIKE 'session.% recorded'
@@ -77,6 +79,7 @@ fn recalled_from_row(row: &rusqlite::Row) -> Result<RecalledEpisode, rusqlite::E
         topics: row.get(3)?,
         session_started_at: row.get(4)?,
         session_id: row.get(5)?,
+        agent_kind: row.get(6)?,
     })
 }
 

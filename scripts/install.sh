@@ -10,7 +10,7 @@ INTEGRATE=1
 
 usage() {
   echo "usage: install.sh [--bin PATH] [--prefix DIR] [--home DIR] [--hosts LIST] [--no-integrate] [--no-build]" >&2
-  echo "  --hosts LIST   auto (default), all, or a comma-separated list: codex,claude-code,opencode,hermes" >&2
+  echo "  --hosts LIST   auto (default), all, or a comma-separated list: codex,claude-code,opencode,hermes,pi,omp" >&2
 }
 
 while [ $# -gt 0 ]; do
@@ -60,7 +60,7 @@ fi
 
 if [ "$INTEGRATE" -eq 1 ]; then
   if [ "$HOSTS" = "auto" ]; then
-    echo "detecting agent hosts (codex, claude-code, opencode, hermes)"
+    echo "detecting agent hosts (codex, claude-code, opencode, hermes, pi, omp)"
   fi
   if [ -n "$DATA_HOME" ]; then
     if "$TARGET" --home "$DATA_HOME" integration install "$HOSTS"; then :; else

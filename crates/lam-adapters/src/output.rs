@@ -11,7 +11,7 @@ pub fn empty_output(host: Host) -> ContextOutput {
     match host {
         Host::OpenCode => ContextOutput::Json("{\"context_text\": \"\"}".to_string()),
         Host::Hermes => ContextOutput::Json("{\"context\": \"\"}".to_string()),
-        Host::Codex | Host::ClaudeCode => ContextOutput::Text(String::new()),
+        Host::Codex | Host::ClaudeCode | Host::Pi | Host::Omp => ContextOutput::Text(String::new()),
     }
 }
 
@@ -22,7 +22,7 @@ pub fn render_context(host: Host, response: &lam_core::ContextResponse) -> Conte
             ContextOutput::Json(serde_json::json!({"context_text": body}).to_string())
         }
         Host::Hermes => ContextOutput::Json(serde_json::json!({"context": body}).to_string()),
-        Host::Codex | Host::ClaudeCode => ContextOutput::Text(body),
+        Host::Codex | Host::ClaudeCode | Host::Pi | Host::Omp => ContextOutput::Text(body),
     }
 }
 

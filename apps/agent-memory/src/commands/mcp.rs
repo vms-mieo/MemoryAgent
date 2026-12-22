@@ -205,6 +205,11 @@ struct ContextArgs {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct SessionNoteArgs {
+    id: String,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct VaultSearchArgs {
     query: String,
     project_id: Option<String>,
@@ -707,7 +712,46 @@ fn context_impl(home: &Path, args: ContextArgs) -> Result<String, lam_core::LamE
     if let Some(note) = as_of_warning(&args.as_of)? {
         response.warnings.push(note);
     }
-    serde_json::to_string(&response).map_err(lam_core::LamError::from)
+    let mut document = serde_json::to_value(&response).map_err(lam_core::LamError::from)?;
+    let notes = lam_storage::recall_episodes(
+        &conn,
+        &project.id,
+        &args.task,
+        "",
+        SESSION_NOTE_LIMIT,
+        chrono::Utc::now(),
+    )?;
+    document["session_notes"] = notes
+        .iter()
+        .map(|note| {
+            session_note_json(
+                note,
+                lam_storage::focused_excerpt(&note.summary, &args.task, SESSION_NOTE_CHARS),
+            )
+        })
+        .collect();
+    serde_json::to_string(&document).map_err(lam_core::LamError::from)
+}
+
+const SESSION_NOTE_LIMIT: usize = 3;
+const SESSION_NOTE_CHARS: usize = 320;
+
+fn session_note_json(note: &lam_storage::RecalledEpisode, text: String) -> serde_json::Value {
+    serde_json::json!({
+        "id": note.episode_id,
+        "agent": note.agent_kind,
+        "session_started_at": note.session_started_at,
+        "text": text,
+    })
+}
+
+fn session_note_impl(home: &Path, args: SessionNoteArgs) -> Result<String, lam_core::LamError> {
+    let (conn, _) = open_workspace(home)?;
+    let notes: Vec<serde_json::Value> = lam_storage::episode_with_neighbors(&conn, &args.id)?
+        .iter()
+        .map(|note| session_note_json(note, note.summary.clone()))
+        .collect();
+    serde_json::to_string(&notes).map_err(lam_core::LamError::from)
 }
 
 fn hybrid_context_impl(home: &Path, args: ContextArgs) -> Result<String, lam_core::LamError> {
@@ -893,12 +937,24 @@ impl LamServer {
         save_impl(&self.home, args).map_err(mcp_error)
     }
 
-    #[tool(description = "Build token-bounded reference context for a task")]
+    #[tool(
+        description = "Recall what is known for a task: project memories plus notes from earlier sessions of any agent (Claude Code, Codex, OpenCode, Hermes, Pi, OMP). Call it before starting work"
+    )]
     fn memory_context(
         &self,
         Parameters(args): Parameters<ContextArgs>,
     ) -> Result<String, McpError> {
         context_impl(&self.home, args).map_err(mcp_error)
+    }
+
+    #[tool(
+        description = "Read a full session note by id, with the notes before and after it in that session"
+    )]
+    fn session_note(
+        &self,
+        Parameters(args): Parameters<SessionNoteArgs>,
+    ) -> Result<String, McpError> {
+        session_note_impl(&self.home, args).map_err(mcp_error)
     }
 
     #[tool(description = "Approve, reject, or dispute a memory by appending a revision")]
