@@ -8,6 +8,7 @@ pub use context::build_hybrid_context;
 pub use context::HybridContext;
 pub use context::HybridItem;
 pub use fts::multi_search;
+pub use fts::search_everywhere;
 pub use fusion::fuse;
 pub use fusion::FusedHit;
 pub use fusion::ScorePart;

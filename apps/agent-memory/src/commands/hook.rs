@@ -357,7 +357,7 @@ fn is_human_prompt(event: &lam_core::NormalizedEvent) -> bool {
     event.event_type == "prompt.submit" && !excerpt.trim_start().starts_with('<')
 }
 
-pub(crate) const SHOW_HINT: &str = "full note: agent-memory session show <id>";
+pub(crate) const SHOW_HINT: &str = "full note: agent-memory session show <id>; other projects: agent-memory search --query <words>";
 const SHORT_ID_CHARS: usize = 8;
 
 pub(crate) fn episode_line(

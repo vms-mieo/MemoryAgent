@@ -92,6 +92,40 @@ pub fn multi_search(
     Ok(out)
 }
 
+pub fn search_everywhere(
+    conn: &rusqlite::Connection,
+    query: &str,
+    per_source: usize,
+    now: DateTime<Utc>,
+) -> Result<GroupedHits, lam_core::LamError> {
+    let mut all = GroupedHits::default();
+    for project in lam_storage::list_projects(conn)? {
+        let found = multi_search(conn, &project.id, query, per_source, now)?;
+        let named = |hits: Vec<UnifiedHit>| {
+            hits.into_iter().map(|hit| UnifiedHit {
+                source_ref: format!("{}: {}", project.name, hit.source_ref),
+                ..hit
+            })
+        };
+        all.memories.extend(named(found.memories));
+        all.episodes.extend(named(found.episodes));
+        all.vault.extend(named(found.vault));
+        all.graph.extend(named(found.graph));
+    }
+    for hits in [
+        &mut all.memories,
+        &mut all.episodes,
+        &mut all.vault,
+        &mut all.graph,
+    ] {
+        hits.sort_by(|left, right| left.rank.total_cmp(&right.rank));
+        let mut seen = std::collections::HashSet::new();
+        hits.retain(|hit| seen.insert(hit.id.clone()));
+        hits.truncate(per_source);
+    }
+    Ok(all)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +148,30 @@ mod tests {
         let project = lam_core::ProjectId::new();
         assert!(multi_search(&conn, &project, "   ", 5, at()).is_err());
         assert!(multi_search(&conn, &project, "x", 0, at()).is_err());
+    }
+
+    #[test]
+    fn search_everywhere_names_the_project_of_each_note() {
+        let mut conn = migrated_conn();
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["alpha", "beta"] {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(&root).expect("dir");
+            let mut event: lam_core::NormalizedEvent = serde_json::from_value(serde_json::json!({
+                "schema_version": 1, "host": "claude-code", "event_type": "session.stop",
+                "external_session_id": name, "event_id": format!("stop-{name}"),
+                "cwd": root.to_string_lossy(), "git_branch": null,
+                "timestamp": "2026-11-02T09:00:00Z",
+                "payload": {"last_message_excerpt": format!("{name} prompt audit finished")},
+            }))
+            .expect("event");
+            lam_storage::ingest_normalized(&mut conn, &mut event, 365, at()).expect("ingest");
+        }
+        let found = search_everywhere(&conn, "prompt-audit", 5, at()).expect("search");
+        assert_eq!(found.episodes.len(), 2);
+        assert!(found
+            .episodes
+            .iter()
+            .any(|hit| hit.source_ref.starts_with("beta: ")));
     }
 }

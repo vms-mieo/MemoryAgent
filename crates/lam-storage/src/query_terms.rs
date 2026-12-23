@@ -4,6 +4,8 @@ const MIN_TERM_CHARS: usize = 2;
 const MIN_PREFIX_CHARS: usize = 4;
 const MIN_MATCHED_TERMS: usize = 2;
 const EXCERPT_STEP_WORDS: usize = 8;
+const MIN_MATCHED_SHARE: f64 = 0.25;
+const SYLLABLE_WEIGHT: f64 = 0.5;
 
 const COMMON_WORDS: &str = "
 nhé hãy cho có bạn không để lại đi tôi phần xem ở đang và dùng làm này được rồi chưa thì đã như là
@@ -47,33 +49,90 @@ pub(crate) fn fallback_query(raw: &str) -> Option<String> {
         .or_else(|| any_of(&tokens(raw).take(MAX_RAW_TOKENS).collect::<Vec<_>>()))
 }
 
-pub(crate) fn matched_term_count(terms: &[String], text: &str) -> usize {
+fn matched_terms(terms: &[String], text: &str) -> Vec<bool> {
     let words: std::collections::HashSet<String> =
         text.lines().map(without_label).flat_map(tokens).collect();
     terms
         .iter()
-        .filter(|term| words.iter().any(|word| same_stem(word, term)))
+        .map(|term| words.iter().any(|word| same_stem(word, term)))
+        .collect()
+}
+
+pub(crate) fn matched_term_count(terms: &[String], text: &str) -> usize {
+    matched_terms(terms, text)
+        .into_iter()
+        .filter(|hit| *hit)
         .count()
+}
+
+pub(crate) fn term_weights(
+    conn: &rusqlite::Connection,
+    index: &str,
+    terms: &[String],
+) -> Result<Vec<f64>, lam_core::LamError> {
+    let storage = |e: rusqlite::Error| lam_core::LamError::storage(e.to_string());
+    let total: i64 = conn
+        .query_row(&format!("SELECT count(*) FROM {index}"), [], |row| {
+            row.get(0)
+        })
+        .map_err(storage)?;
+    let mut statement = conn
+        .prepare(&format!(
+            "SELECT count(*) FROM {index} WHERE {index} MATCH ?1"
+        ))
+        .map_err(storage)?;
+    terms
+        .iter()
+        .map(|term| {
+            let found: i64 = statement
+                .query_row([format!("\"{term}\"")], |row| row.get(0))
+                .map_err(storage)?;
+            if found == 0 {
+                return Ok(0.0);
+            }
+            let rarity = ((total as f64 + 1.0) / (found as f64 + 0.5)).ln().max(0.1);
+            Ok(if term.is_ascii() {
+                rarity
+            } else {
+                rarity * SYLLABLE_WEIGHT
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn keep_relevant<T>(
     terms: &[String],
+    weights: &[f64],
     candidates: Vec<T>,
     text_of: impl Fn(&T) -> &str,
 ) -> Vec<T> {
-    let mut scored: Vec<(usize, T)> = candidates
+    let total: f64 = weights.iter().sum();
+    let mut scored: Vec<(f64, usize, T)> = candidates
         .into_iter()
-        .map(|candidate| (matched_term_count(terms, text_of(&candidate)), candidate))
+        .map(|candidate| {
+            let matched = matched_terms(terms, text_of(&candidate));
+            let count = matched.iter().filter(|hit| **hit).count();
+            let weight = matched
+                .iter()
+                .zip(weights)
+                .filter(|(hit, _)| **hit)
+                .map(|(_, weight)| weight)
+                .sum();
+            (weight, count, candidate)
+        })
         .collect();
     let best = scored
         .iter()
-        .map(|(matches, _)| *matches)
-        .max()
-        .unwrap_or(0);
-    let required = terms.len().min(MIN_MATCHED_TERMS).max(best.div_ceil(2));
-    scored.retain(|(matches, _)| *matches >= required);
-    scored.sort_by_key(|(matches, _)| std::cmp::Reverse(*matches));
-    scored.into_iter().map(|(_, candidate)| candidate).collect()
+        .map(|(weight, _, _)| *weight)
+        .fold(0.0, f64::max);
+    let required_weight = (best / 2.0).max(total * MIN_MATCHED_SHARE);
+    let required_count = terms.len().min(MIN_MATCHED_TERMS);
+    scored.retain(|(weight, count, _)| *count >= required_count && *weight >= required_weight);
+    scored.sort_by(|left, right| right.0.total_cmp(&left.0));
+    scored
+        .into_iter()
+        .map(|(_, _, candidate)| candidate)
+        .collect()
 }
 
 pub fn focused_excerpt(text: &str, query: &str, limit: usize) -> String {
@@ -134,13 +193,31 @@ mod tests {
     #[test]
     fn weak_matches_are_dropped_when_a_strong_one_exists() {
         let terms = salient_terms("kafka topic retention cluster broker");
+        let weights = vec![1.0; terms.len()];
         let kept = keep_relevant(
             &terms,
+            &weights,
             vec!["kafka topic only", "kafka topic retention cluster broker"],
             |text| text,
         );
         assert_eq!(kept, ["kafka topic retention cluster broker"]);
-        assert!(keep_relevant(&terms, vec!["one kafka mention"], |text| text).is_empty());
+        assert!(keep_relevant(&terms, &weights, vec!["one kafka mention"], |text| text).is_empty());
+    }
+
+    #[test]
+    fn everyday_words_do_not_outweigh_the_rare_topic_word() {
+        let terms: Vec<String> = ["mặc", "định", "giữ", "agentmemory", "hook"]
+            .map(String::from)
+            .to_vec();
+        let weights = [1.4, 1.1, 1.2, 7.0, 4.5];
+        let kept = keep_relevant(
+            &terms,
+            &weights,
+            vec!["giữ mức zoom mặc định", "agentmemory hook cũ"],
+            |text| text,
+        );
+        assert_eq!(kept, ["agentmemory hook cũ"]);
+        assert!(keep_relevant(&terms, &weights, vec!["zoom mặc định"], |text| text).is_empty());
     }
 
     #[test]

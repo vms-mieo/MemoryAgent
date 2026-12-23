@@ -2,7 +2,7 @@ use crate::pipeline::run_configured_extractor;
 use crate::pipeline::CandidateFact;
 use crate::pipeline::ExtractorChoice;
 
-const BATCH_CHARS: usize = 6000;
+const BATCH_CHARS: usize = 12_000;
 const KNOWN_LIMIT: usize = 12;
 const KNOWN_CHARS: usize = 140;
 

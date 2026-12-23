@@ -132,7 +132,9 @@ pub fn recall_episodes(
             RECALL_CANDIDATE_POOL
         ],
     )?;
-    let ranked = crate::query_terms::keep_relevant(&terms, matched, |episode| &episode.summary);
+    let weights = crate::query_terms::term_weights(conn, "episode_fts", &terms)?;
+    let ranked =
+        crate::query_terms::keep_relevant(&terms, &weights, matched, |episode| &episode.summary);
     Ok(spread_across_sessions(ranked, limit))
 }
 

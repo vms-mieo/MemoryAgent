@@ -249,7 +249,8 @@ fn build_payload(
                 "prompt_hash".to_string(),
                 serde_json::json!(short_hash(&prompt)),
             );
-            let excerpt: String = prompt.chars().take(500).collect();
+            let (clean_prompt, _) = crate::redact::scrub_text(&prompt);
+            let excerpt: String = clean_prompt.chars().take(500).collect();
             if !excerpt.trim().is_empty() {
                 payload.insert("prompt_excerpt".to_string(), serde_json::json!(excerpt));
             }

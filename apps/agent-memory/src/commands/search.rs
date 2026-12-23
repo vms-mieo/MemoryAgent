@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 #[derive(Debug, Args)]
 pub struct SearchArgs {
-    #[arg(long)]
-    pub project: String,
+    #[arg(long, help = "Project path or id; leave out to search every project")]
+    pub project: Option<String>,
     #[arg(long)]
     pub query: String,
     #[arg(long, default_value_t = 5)]
@@ -18,9 +18,14 @@ pub fn run(
 ) -> Result<(), lam_core::LamError> {
     let (mut conn, _) = crate::commands::open_existing(&home)?;
     let now = chrono::Utc::now();
-    let project = lam_storage::resolve_ref(&mut conn, &args.project, now, false)?;
     let limit = (args.limit as usize).clamp(1, 20);
-    let grouped = lam_retrieval::multi_search(&conn, &project.id, &args.query, limit, now)?;
+    let grouped = match &args.project {
+        Some(reference) => {
+            let project = lam_storage::resolve_ref(&mut conn, reference, now, false)?;
+            lam_retrieval::multi_search(&conn, &project.id, &args.query, limit, now)?
+        }
+        None => lam_retrieval::search_everywhere(&conn, &args.query, limit, now)?,
+    };
     if as_json {
         let render = |items: &[lam_retrieval::UnifiedHit]| {
             items
@@ -48,22 +53,26 @@ pub fn run(
             .unwrap_or_else(|_| "{}".to_string())
         );
     } else {
-        println!("== memories ==");
-        for hit in &grouped.memories {
-            println!("- {} ({})", hit.title, hit.source_ref);
-        }
-        println!("== episodes ==");
-        for hit in &grouped.episodes {
-            println!("- {} ({})", hit.title, hit.source_ref);
-        }
-        println!("== vault ==");
-        for hit in &grouped.vault {
-            println!("- {} ({})", hit.title, hit.source_ref);
-        }
-        println!("== graph ==");
-        for hit in &grouped.graph {
-            println!("- {} ({})", hit.title, hit.source_ref);
+        for (heading, hits) in [
+            ("memories", &grouped.memories),
+            ("episodes", &grouped.episodes),
+            ("vault", &grouped.vault),
+            ("graph", &grouped.graph),
+        ] {
+            println!("== {heading} ==");
+            for hit in hits {
+                println!("{}", hit_line(hit));
+            }
         }
     }
     Ok(())
+}
+
+const SHORT_ID_CHARS: usize = 8;
+
+fn hit_line(hit: &lam_retrieval::UnifiedHit) -> String {
+    let id: String = hit.id.chars().take(SHORT_ID_CHARS).collect();
+    let title = hit.title.lines().next().unwrap_or_default();
+    let snippet = hit.snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("- [{id}] {title}: {snippet} ({})", hit.source_ref)
 }

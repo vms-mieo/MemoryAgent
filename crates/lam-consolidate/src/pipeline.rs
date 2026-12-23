@@ -1,6 +1,8 @@
 use chrono::DateTime;
 use chrono::Utc;
 
+const EXTRACT_CHARS: usize = 20_000;
+
 #[derive(Debug, Clone)]
 pub struct PipelineContext {
     pub extractor: Option<ExtractorChoice>,
@@ -446,7 +448,7 @@ pub(crate) fn run_configured_extractor(
             "configured extractor is not supported in pipelines".to_string(),
         )
     })?;
-    let excerpt: String = text.chars().take(8000).collect();
+    let excerpt: String = text.chars().take(EXTRACT_CHARS).collect();
     let found = match extractor.extract(&lam_providers::ExtractInput {
         text: excerpt,
         source_ref: episode_ref.to_string(),

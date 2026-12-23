@@ -104,7 +104,11 @@ fn search_with_fts(
     let history_filter = if params.include_history {
         String::new()
     } else {
-        "AND r.status NOT IN ('archived','superseded','proposed','disputed')".to_string()
+        "AND r.status NOT IN ('archived','superseded','disputed')
+         AND NOT EXISTS (SELECT 1 FROM conflict_reviews c
+             JOIN fact_assertions f ON f.id = c.incoming_assertion_id
+             WHERE f.memory_revision_id = r.id AND c.status = 'open')"
+            .to_string()
     };
     let sql = format!(
         "SELECT m.id, m.project_id, m.scope, m.kind,
@@ -266,11 +270,13 @@ pub fn build_context(
         )?,
         None => Vec::new(),
     };
-    let hits: Vec<SearchHit> = crate::query_terms::keep_relevant(&terms, hits, |hit| &hit.content)
-        .into_iter()
-        .filter(|hit| is_usable(hit.status))
-        .take(CONTEXT_ITEM_LIMIT)
-        .collect();
+    let weights = crate::query_terms::term_weights(conn, "memory_fts", &terms)?;
+    let hits: Vec<SearchHit> =
+        crate::query_terms::keep_relevant(&terms, &weights, hits, |hit| &hit.content)
+            .into_iter()
+            .filter(|hit| is_usable(hit.status))
+            .take(CONTEXT_ITEM_LIMIT)
+            .collect();
     let policy = crate::policies::get_policy(conn, project_id)
         .unwrap_or_else(|_| crate::policies::ProjectPolicy::default_for(*project_id));
     let hits: Vec<SearchHit> = if policy.strict() {

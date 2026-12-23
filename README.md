@@ -77,6 +77,12 @@ captured automatically. Hermes asks once before it runs new hooks; answer yes.
 
 - Recalled notes carry a short id; `agent-memory session show <id>` prints the full
   note plus the ones before and after it.
+- `agent-memory search --query "<words>"` searches every project; add `--project <path>`
+  for one. MCP clients pass `all_projects: true` to `memory_search`.
+- Secrets are redacted before anything is stored or sent. After an upgrade, run
+  `agent-memory privacy scrub --dry-run`, then `agent-memory privacy scrub`, to apply the
+  current rules to notes, memories and the search index. A bare password with no label
+  next to it cannot be recognised.
 - Before the first Edit or Write of a file in a Claude Code session, the `PreToolUse`
   hook shows earlier notes that mention that file. It never blocks the edit.
 - `provider = "claude-cli"` extracts long-term memories through the local `claude`

@@ -295,7 +295,11 @@ fn episode_summary(event: &lam_core::NormalizedEvent) -> String {
                 _ => continue,
             };
             if !text.trim().is_empty() {
-                parts.push(format!("{key}: {}", truncate_chars(&text, 500)));
+                let limit = match key {
+                    "last_message_excerpt" => lam_adapters::NOTE_CAP,
+                    _ => 500,
+                };
+                parts.push(format!("{key}: {}", truncate_chars(&text, limit)));
             }
         }
     }

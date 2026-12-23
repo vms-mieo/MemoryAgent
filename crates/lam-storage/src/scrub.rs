@@ -3,87 +3,106 @@ pub struct ScrubReport {
     pub changed: usize,
 }
 
-pub fn scrub_stored_events(
+const SCRUBBED_COLUMNS: &[(&str, &str)] = &[
+    ("session_events", "sanitized_payload"),
+    ("working_states", "state_json"),
+    ("episodes", "abstract"),
+    ("episodes", "summary"),
+    ("memory_revisions", "content"),
+    ("fact_assertions", "value_json"),
+    ("document_chunks", "content"),
+];
+const INDEXED_COLUMNS: &[(&str, &str)] = &[
+    ("episode_fts", "abstract"),
+    ("episode_fts", "summary"),
+    ("memory_fts", "content"),
+    ("document_fts", "content"),
+];
+
+fn storage(error: rusqlite::Error) -> lam_core::LamError {
+    lam_core::LamError::storage(error.to_string())
+}
+
+pub fn scrub_stored_text(
     conn: &mut rusqlite::Connection,
     dry_run: bool,
 ) -> Result<ScrubReport, lam_core::LamError> {
-    let mut query = conn
-        .prepare("SELECT id, sanitized_payload FROM session_events")
-        .map_err(|e| lam_core::LamError::storage(e.to_string()))?;
-    let rows: Vec<(String, String)> = query
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-        .map_err(|e| lam_core::LamError::storage(e.to_string()))?
-        .collect::<Result<Vec<(String, String)>, _>>()
-        .map_err(|e| lam_core::LamError::storage(e.to_string()))?;
-    drop(query);
     let mut report = ScrubReport {
-        scanned: rows.len(),
+        scanned: 0,
         changed: 0,
     };
-    let mut pending: Vec<(String, String)> = Vec::new();
-    for (id, raw) in &rows {
-        match scrub_payload(raw) {
-            Some(clean) if clean != *raw => {
-                report.changed += 1;
-                if !dry_run {
-                    pending.push((id.clone(), clean));
-                }
-            }
-            _ => {}
+    conn.pragma_update(None, "secure_delete", "ON")
+        .map_err(storage)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    for (table, column) in SCRUBBED_COLUMNS {
+        let (scanned, changed) = scrub_column(&tx, table, column, dry_run)?;
+        report.scanned += scanned;
+        report.changed += changed;
+    }
+    let mut index_changes = 0;
+    for (table, column) in INDEXED_COLUMNS {
+        index_changes += scrub_column(&tx, table, column, dry_run)?.1;
+    }
+    if index_changes > 0 && !dry_run {
+        for table in ["episode_fts", "memory_fts", "document_fts"] {
+            tx.execute(
+                &format!("INSERT INTO {table}({table}) VALUES ('optimize')"),
+                [],
+            )
+            .map_err(storage)?;
         }
     }
-    if !dry_run {
-        let tx = conn
-            .transaction()
-            .map_err(|e| lam_core::LamError::storage(e.to_string()))?;
-        for (id, clean) in &pending {
-            tx.execute(
-                "UPDATE session_events SET sanitized_payload = ?1 WHERE id = ?2",
-                rusqlite::params![clean, id],
-            )
-            .map_err(|e| lam_core::LamError::storage(e.to_string()))?;
-        }
-        tx.commit()
-            .map_err(|e| lam_core::LamError::storage(e.to_string()))?;
-        if !pending.is_empty() {
-            crate::db::harden_current_db(conn);
-        }
+    tx.commit().map_err(storage)?;
+    if !dry_run && report.changed + index_changes > 0 {
+        conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(storage)?;
+        crate::db::harden_current_db(conn);
     }
     Ok(report)
 }
 
-fn scrub_payload(raw: &str) -> Option<String> {
-    match serde_json::from_str::<serde_json::Value>(raw) {
-        Ok(mut value) => {
-            if scrub_value(&mut value) == 0 {
-                return None;
-            }
-            serde_json::to_string(&value).ok()
-        }
-        Err(_) => {
-            let (cleaned, hits) = lam_adapters::scrub_text(raw);
-            if hits == 0 || cleaned == raw {
-                None
-            } else {
-                Some(cleaned)
-            }
+fn scrub_column(
+    conn: &rusqlite::Connection,
+    table: &str,
+    column: &str,
+    dry_run: bool,
+) -> Result<(usize, usize), lam_core::LamError> {
+    let mut query = conn
+        .prepare(&format!("SELECT rowid, {column} FROM {table}"))
+        .map_err(storage)?;
+    let rows: Vec<(i64, String)> = query
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(storage)?
+        .collect::<Result<_, _>>()
+        .map_err(storage)?;
+    let mut changed = 0;
+    for (rowid, raw) in &rows {
+        let Some(clean) = scrubbed(raw) else {
+            continue;
+        };
+        changed += 1;
+        if !dry_run {
+            conn.execute(
+                &format!("UPDATE {table} SET {column} = ?1 WHERE rowid = ?2"),
+                rusqlite::params![clean, rowid],
+            )
+            .map_err(storage)?;
         }
     }
+    Ok((rows.len(), changed))
 }
 
-fn scrub_value(value: &mut serde_json::Value) -> usize {
-    match value {
-        serde_json::Value::String(text) => {
-            let (cleaned, hits) = lam_adapters::scrub_text(text);
-            if hits > 0 {
-                *text = cleaned;
-            }
-            hits
+fn scrubbed(raw: &str) -> Option<String> {
+    let (clean, hits) = match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(value) => {
+            let (clean, hits) = lam_core::secrets::scrub_json(value);
+            (clean.to_string(), hits)
         }
-        serde_json::Value::Array(items) => items.iter_mut().map(scrub_value).sum(),
-        serde_json::Value::Object(map) => map.values_mut().map(scrub_value).sum(),
-        _ => 0,
-    }
+        Err(_) => lam_core::secrets::scrub_text(raw),
+    };
+    (hits > 0).then_some(clean)
 }
 
 #[cfg(test)]
@@ -127,7 +146,7 @@ mod tests {
     #[test]
     fn dry_run_changes_nothing() {
         let mut conn = seeded_conn();
-        let report = scrub_stored_events(&mut conn, true).expect("scrub");
+        let report = scrub_stored_text(&mut conn, true).expect("scrub");
         assert_eq!(report.scanned, 2);
         assert_eq!(report.changed, 1);
         let raw: String = conn
@@ -143,7 +162,7 @@ mod tests {
     #[test]
     fn scrub_rewrites_leaked_payload() {
         let mut conn = seeded_conn();
-        let report = scrub_stored_events(&mut conn, false).expect("scrub");
+        let report = scrub_stored_text(&mut conn, false).expect("scrub");
         assert_eq!(report.scanned, 2);
         assert_eq!(report.changed, 1);
         let raw: String = conn
@@ -168,8 +187,43 @@ mod tests {
     #[test]
     fn scrub_is_idempotent() {
         let mut conn = seeded_conn();
-        scrub_stored_events(&mut conn, false).expect("first");
-        let report = scrub_stored_events(&mut conn, false).expect("second");
+        scrub_stored_text(&mut conn, false).expect("first");
+        let report = scrub_stored_text(&mut conn, false).expect("second");
         assert_eq!(report.changed, 0);
+    }
+
+    #[test]
+    fn scrub_reaches_notes_memories_and_their_search_index() {
+        let mut conn = seeded_conn();
+        let leak = "PGPASSWORD=Zq7Rk2Lm9Xw4 psql";
+        conn.execute_batch(&format!(
+            "INSERT INTO episodes (id, session_id, abstract, summary, topics, quality)
+                 VALUES ('ep1', 's1', '{leak}', '{leak}', 't', 0.5);
+             INSERT INTO episode_fts (episode_id, abstract, summary, topics)
+                 VALUES ('ep1', '{leak}', '{leak}', 't');
+             INSERT INTO memory_fts (memory_id, content) VALUES ('m1', '{leak}');"
+        ))
+        .expect("seed");
+        scrub_stored_text(&mut conn, false).expect("scrub");
+        for (table, column) in [
+            ("episodes", "summary"),
+            ("episode_fts", "abstract"),
+            ("memory_fts", "content"),
+        ] {
+            let text: String = conn
+                .query_row(&format!("SELECT {column} FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .expect("text");
+            assert_eq!(text, "PGPASSWORD=[REDACTED:credential] psql");
+        }
+        let found: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM episode_fts WHERE episode_fts MATCH 'Zq7Rk2Lm9Xw4'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(found, 0);
     }
 }

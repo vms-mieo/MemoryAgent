@@ -32,6 +32,7 @@ schemars = "1"
 ignore = "0.4"
 toml_edit = "0.22"
 serde_yaml = "0.9"
+regex = { version = "1.13", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 
 [profile.release]
 lto = true

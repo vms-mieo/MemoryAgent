@@ -158,6 +158,8 @@ fn as_of_warning(raw: &Option<String>) -> Result<Option<String>, lam_core::LamEr
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct SearchArgs {
     query: String,
+    #[schemars(description = "Search every project instead of one; also returns session notes")]
+    all_projects: Option<bool>,
     project_id: Option<String>,
     project_path: Option<String>,
     scope: Option<String>,
@@ -476,8 +478,38 @@ fn graph_traverse_impl(home: &Path, args: GraphTraverseArgs) -> Result<String, l
     .map_err(lam_core::LamError::from)
 }
 
+fn search_everywhere_impl(
+    conn: &rusqlite::Connection,
+    args: &SearchArgs,
+) -> Result<String, lam_core::LamError> {
+    let limit = checked_limit(args.limit)?;
+    let found = lam_retrieval::search_everywhere(conn, &args.query, limit, chrono::Utc::now())?;
+    let render = |hits: &[lam_retrieval::UnifiedHit]| -> Vec<serde_json::Value> {
+        hits.iter()
+            .map(|hit| {
+                serde_json::json!({
+                    "id": hit.id,
+                    "title": hit.title,
+                    "snippet": hit.snippet,
+                    "source": hit.source_ref,
+                })
+            })
+            .collect()
+    };
+    serde_json::to_string(&serde_json::json!({
+        "schema_version": 1,
+        "items": render(&found.memories),
+        "session_notes": render(&found.episodes),
+        "warnings": [],
+    }))
+    .map_err(lam_core::LamError::from)
+}
+
 fn search_impl(home: &Path, args: SearchArgs) -> Result<String, lam_core::LamError> {
     let (mut conn, _) = open_workspace(home)?;
+    if args.all_projects == Some(true) {
+        return search_everywhere_impl(&conn, &args);
+    }
     let project = resolve_existing(&mut conn, &args.project_id, &args.project_path)?;
     let scope = args
         .scope

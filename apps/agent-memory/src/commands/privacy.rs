@@ -38,7 +38,7 @@ fn run_scrub(
 ) -> Result<(), lam_core::LamError> {
     let (_, paths) = crate::commands::open_existing(&home)?;
     let mut conn = lam_storage::open(&paths.db_file, 3000)?;
-    let report = lam_storage::scrub_stored_events(&mut conn, args.dry_run)?;
+    let report = lam_storage::scrub_stored_text(&mut conn, args.dry_run)?;
     if as_json {
         println!(
             "{}",
@@ -51,26 +51,33 @@ fn run_scrub(
         );
     } else if args.dry_run {
         println!(
-            "dry run: {} stored events scanned, {} would be redacted",
+            "dry run: {} stored texts scanned, {} would be redacted",
             report.scanned, report.changed
         );
     } else {
         println!(
-            "scrubbed {} stored events, {} redacted",
+            "scrubbed {} stored texts, {} redacted",
             report.scanned, report.changed
         );
     }
     Ok(())
 }
 
-fn scan_bytes(bytes: &[u8]) -> Vec<(usize, String)> {
+const SQLITE_MAGIC: &[u8] = b"SQLite format 3";
+
+fn is_database_file(path: &std::path::Path, bytes: &[u8]) -> bool {
+    let name = path.to_string_lossy();
+    bytes.starts_with(SQLITE_MAGIC) || name.ends_with("-wal") || name.ends_with("-shm")
+}
+
+fn scan_bytes(bytes: &[u8], find: fn(&str) -> Option<&'static str>) -> Vec<(usize, String)> {
     let text = String::from_utf8_lossy(bytes);
     let mut findings = Vec::new();
     for (number, line) in text.lines().enumerate() {
         if line.len() > 1_048_576 {
             continue;
         }
-        if let Some(kind) = lam_core::secrets::find_secret_kind(line) {
+        if let Some(kind) = find(line) {
             findings.push((number + 1, kind.to_string()));
             if findings.len() >= 100 {
                 break;
@@ -110,16 +117,24 @@ fn run_audit(
 ) -> Result<(), lam_core::LamError> {
     let (_, paths) = crate::commands::open_existing(&home)?;
     let targets = collect_targets(&paths, &args.path);
+    let mut conn = lam_storage::open(&paths.db_file, 3000)?;
+    let stored = lam_storage::scrub_stored_text(&mut conn, true)?;
+    drop(conn);
     let mut files_scanned = 0;
     let mut files_with_findings = Vec::new();
-    let mut total_findings = 0;
+    let mut total_findings = stored.changed;
     for target in &targets {
         let bytes = match std::fs::read(target) {
             Ok(found) => found,
             Err(_) => continue,
         };
         files_scanned += 1;
-        let findings = scan_bytes(&bytes);
+        let find = if is_database_file(target, &bytes) {
+            lam_core::secrets::find_token_format
+        } else {
+            lam_core::secrets::find_secret_kind
+        };
+        let findings = scan_bytes(&bytes, find);
         if !findings.is_empty() {
             total_findings += findings.len();
             files_with_findings.push(serde_json::json!({
@@ -137,6 +152,7 @@ fn run_audit(
             serde_json::to_string_pretty(&serde_json::json!({
                 "files_scanned": files_scanned,
                 "total_findings": total_findings,
+                "stored_texts_with_findings": stored.changed,
                 "files_with_findings": files_with_findings,
                 "remote_provider": remote_summary(&paths),
             }))

@@ -101,7 +101,7 @@ pub use query_terms::focused_excerpt;
 pub use remote::record_remote_call;
 pub use remote::remote_call_count;
 pub use remote::RemoteCall;
-pub use scrub::scrub_stored_events;
+pub use scrub::scrub_stored_text;
 pub use scrub::ScrubReport;
 pub use search::build_context;
 pub use search::memories_mentioning_file;

@@ -49,18 +49,18 @@ pub fn parse_bytes(
     })?;
     let text = raw.replace("\r\n", "\n");
     match kind {
-        FileKind::Markdown => Ok(ParsedDoc {
-            title: markdown_title(&text).or_else(|| Some(file_stem.to_string())),
-            text,
-            redacted: false,
-        }),
-        FileKind::Text => Ok(ParsedDoc {
-            title: Some(file_stem.to_string()),
-            text,
-            redacted: false,
-        }),
+        FileKind::Markdown => {
+            let doc = parse_lines(&text, file_stem);
+            let title = markdown_title(&doc.text);
+            Ok(ParsedDoc {
+                title: title.or(doc.title),
+                ..doc
+            })
+        }
         FileKind::Json => Ok(parse_json(&text)),
-        FileKind::Yaml | FileKind::Toml | FileKind::Csv => Ok(parse_lines(&text, file_stem)),
+        FileKind::Text | FileKind::Yaml | FileKind::Toml | FileKind::Csv => {
+            Ok(parse_lines(&text, file_stem))
+        }
     }
 }
 
@@ -80,14 +80,14 @@ fn markdown_title(text: &str) -> Option<String> {
 fn parse_json(text: &str) -> ParsedDoc {
     let (cleaned, redacted) = match serde_json::from_str::<serde_json::Value>(text) {
         Ok(value) => {
-            let (next, hits) = redact_json(value);
+            let (next, hits) = lam_core::secrets::scrub_json(value);
             (
                 serde_json::to_string_pretty(&next).unwrap_or_else(|_| text.to_string()),
                 hits > 0,
             )
         }
         Err(_) => {
-            let (next, hits) = redact_lines(text);
+            let (next, hits) = lam_core::secrets::scrub_text(text);
             (next, hits > 0)
         }
     };
@@ -98,62 +98,13 @@ fn parse_json(text: &str) -> ParsedDoc {
     }
 }
 
-fn redact_json(value: serde_json::Value) -> (serde_json::Value, usize) {
-    match value {
-        serde_json::Value::String(text) => {
-            if lam_core::secrets::find_secret_kind(&text).is_some() {
-                (serde_json::Value::String("[REDACTED]".to_string()), 1)
-            } else {
-                (serde_json::Value::String(text), 0)
-            }
-        }
-        serde_json::Value::Array(items) => {
-            let mut hits = 0;
-            let out = items
-                .into_iter()
-                .map(|item| {
-                    let (next, count) = redact_json(item);
-                    hits += count;
-                    next
-                })
-                .collect();
-            (serde_json::Value::Array(out), hits)
-        }
-        serde_json::Value::Object(map) => {
-            let mut hits = 0;
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (key, item) in map {
-                let (next, count) = redact_json(item);
-                hits += count;
-                out.insert(key, next);
-            }
-            (serde_json::Value::Object(out), hits)
-        }
-        other => (other, 0),
-    }
-}
-
 fn parse_lines(text: &str, file_stem: &str) -> ParsedDoc {
-    let (cleaned, hits) = redact_lines(text);
+    let (cleaned, hits) = lam_core::secrets::scrub_text(text);
     ParsedDoc {
         title: Some(file_stem.to_string()),
         text: cleaned,
         redacted: hits > 0,
     }
-}
-
-fn redact_lines(text: &str) -> (String, usize) {
-    let mut hits = 0;
-    let mut out = Vec::new();
-    for line in text.lines() {
-        if lam_core::secrets::find_secret_kind(line).is_some() {
-            hits += 1;
-            out.push("[REDACTED]".to_string());
-        } else {
-            out.push(line.to_string());
-        }
-    }
-    (out.join("\n"), hits)
 }
 
 #[cfg(test)]
